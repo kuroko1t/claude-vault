@@ -96,14 +96,14 @@ const FTS_INDEX_VERSION: i64 = 1;
 /// inserts write to it from Rust, deletes are handled by a trigger.
 /// Returns whether this call rebuilt the index.
 fn migrate_fts(conn: &Connection) -> Result<bool> {
-    if fts_index_version(conn)? == FTS_INDEX_VERSION {
+    if fts_up_to_date(conn)? {
         return Ok(false);
     }
 
     // Take the write lock first and check again: another connection may have
     // rebuilt the index while we were waiting for it.
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    if fts_index_version(&tx)? == FTS_INDEX_VERSION {
+    if fts_up_to_date(&tx)? {
         tx.commit()?;
         return Ok(false);
     }
@@ -151,8 +151,23 @@ fn migrate_fts(conn: &Connection) -> Result<bool> {
     Ok(true)
 }
 
-fn fts_index_version(conn: &Connection) -> Result<i64> {
-    Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
+/// Releases before the CJK index recreate their `messages_ai`/`messages_au`
+/// triggers whenever they open the database. If one did, rows it inserted
+/// were indexed without per-character splitting, so the index is rebuilt
+/// (which also drops those triggers) even though `user_version` is current.
+fn fts_up_to_date(conn: &Connection) -> Result<bool> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version != FTS_INDEX_VERSION {
+        return Ok(false);
+    }
+    let legacy_triggers: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'trigger'
+            AND (name IN ('messages_ai', 'messages_au')
+                 OR (name = 'messages_ad' AND sql LIKE '%''delete''%')))",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(!legacy_triggers)
 }
 
 pub fn upsert_session(
@@ -903,6 +918,47 @@ mod tests {
 
         let conn = open_db(tmp.path()).unwrap();
         assert_eq!(search_all(&conn, "預算").len(), 1);
+    }
+
+    #[test]
+    fn test_reindexes_after_legacy_release_reopened_db() {
+        let tmp = NamedTempFile::new().unwrap();
+        let conn = open_db(tmp.path()).unwrap();
+        upsert_session(&conn, "s1", "proj", None).unwrap();
+        insert_message(&conn, "s1", Some("u1"), "user", "本月預算對照表", None).unwrap();
+
+        // What an older release does on open and import: recreate its
+        // triggers (messages_ad already exists) and insert raw content.
+        conn.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+                INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
+             END;
+             CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
+                INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', old.id, old.content);
+                INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
+             END;
+             INSERT INTO messages(session_id, uuid, role, content)
+                VALUES ('s1', 'u2', 'user', '新的預算計畫');",
+        )
+        .unwrap();
+        assert_eq!(search_all(&conn, "預算").len(), 1);
+        drop(conn);
+
+        let conn = open_db(tmp.path()).unwrap();
+        assert_eq!(search_all(&conn, "預算").len(), 2);
+        let triggers: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(triggers, ["messages_ad"]);
+
+        // Inserts after the rebuild are indexed once, by Rust only.
+        insert_message(&conn, "s1", Some("u3"), "user", "預算 again", None).unwrap();
+        assert_eq!(search_all(&conn, "預算").len(), 3);
+        assert!(!migrate_fts(&conn).unwrap());
     }
 
     #[test]
