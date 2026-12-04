@@ -1,6 +1,6 @@
 use crate::fts;
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -94,18 +94,25 @@ const FTS_INDEX_VERSION: i64 = 1;
 /// Bring the FTS index up to `FTS_INDEX_VERSION`, rebuilding it from `messages`
 /// if needed. The index is contentless and holds `fts::index_text(content)`;
 /// inserts write to it from Rust, deletes are handled by a trigger.
-fn migrate_fts(conn: &Connection) -> Result<()> {
-    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version == FTS_INDEX_VERSION {
-        return Ok(());
+/// Returns whether this call rebuilt the index.
+fn migrate_fts(conn: &Connection) -> Result<bool> {
+    if fts_index_version(conn)? == FTS_INDEX_VERSION {
+        return Ok(false);
     }
 
-    let message_count: i64 = conn.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
+    // Take the write lock first and check again: another connection may have
+    // rebuilt the index while we were waiting for it.
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if fts_index_version(&tx)? == FTS_INDEX_VERSION {
+        tx.commit()?;
+        return Ok(false);
+    }
+
+    let message_count: i64 = tx.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
     if message_count > 0 {
         eprintln!("Rebuilding FTS index for CJK search ({message_count} messages)...");
     }
 
-    let tx = conn.unchecked_transaction()?;
     tx.execute_batch(
         "
         DROP TRIGGER IF EXISTS messages_ai;
@@ -141,7 +148,11 @@ fn migrate_fts(conn: &Connection) -> Result<()> {
     if message_count > 0 {
         eprintln!("FTS index rebuilt.");
     }
-    Ok(())
+    Ok(true)
+}
+
+fn fts_index_version(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
 }
 
 pub fn upsert_session(
@@ -663,6 +674,9 @@ pub fn verify(conn: &Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+    use std::time::Duration;
     use tempfile::NamedTempFile;
 
     fn setup_db() -> (Connection, NamedTempFile) {
@@ -798,35 +812,37 @@ mod tests {
         assert!(search_all(&conn, "english").is_empty());
     }
 
+    /// A database as written by releases before the CJK index, with one message.
+    const LEGACY_SCHEMA: &str = "
+        CREATE TABLE sessions (
+            session_id TEXT PRIMARY KEY, project TEXT NOT NULL, started_at TEXT,
+            imported_at TEXT NOT NULL DEFAULT (datetime('now')));
+        CREATE TABLE messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, uuid TEXT,
+            role TEXT NOT NULL, content TEXT NOT NULL, timestamp TEXT);
+        CREATE VIRTUAL TABLE messages_fts USING fts5(
+            content, content_rowid='id', content='messages', tokenize='porter unicode61');
+        CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN
+            INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
+        END;
+        CREATE TRIGGER messages_ad AFTER DELETE ON messages BEGIN
+            INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', old.id, old.content);
+        END;
+        CREATE TRIGGER messages_au AFTER UPDATE ON messages BEGIN
+            INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', old.id, old.content);
+            INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
+        END;
+        INSERT INTO sessions(session_id, project) VALUES ('s1', 'proj');
+        INSERT INTO messages(session_id, uuid, role, content)
+            VALUES ('s1', 'u1', 'user', '本月預算對照表 running');
+    ";
+
     #[test]
     fn test_migrates_legacy_porter_index() {
         let tmp = NamedTempFile::new().unwrap();
         {
             let old = Connection::open(tmp.path()).unwrap();
-            old.execute_batch(
-                "CREATE TABLE sessions (
-                    session_id TEXT PRIMARY KEY, project TEXT NOT NULL, started_at TEXT,
-                    imported_at TEXT NOT NULL DEFAULT (datetime('now')));
-                 CREATE TABLE messages (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, uuid TEXT,
-                    role TEXT NOT NULL, content TEXT NOT NULL, timestamp TEXT);
-                 CREATE VIRTUAL TABLE messages_fts USING fts5(
-                    content, content_rowid='id', content='messages', tokenize='porter unicode61');
-                 CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN
-                    INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
-                 END;
-                 CREATE TRIGGER messages_ad AFTER DELETE ON messages BEGIN
-                    INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', old.id, old.content);
-                 END;
-                 CREATE TRIGGER messages_au AFTER UPDATE ON messages BEGIN
-                    INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', old.id, old.content);
-                    INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
-                 END;
-                 INSERT INTO sessions(session_id, project) VALUES ('s1', 'proj');
-                 INSERT INTO messages(session_id, uuid, role, content)
-                    VALUES ('s1', 'u1', 'user', '本月預算對照表 running');",
-            )
-            .unwrap();
+            old.execute_batch(LEGACY_SCHEMA).unwrap();
             let hits: i64 = old
                 .query_row(
                     "SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH '預算'",
@@ -848,6 +864,44 @@ mod tests {
         let conn = open_db(tmp.path()).unwrap();
         assert!(search_all(&conn, "預算").is_empty());
         insert_message(&conn, "s1", Some("u2"), "user", "新預算", None).unwrap();
+        assert_eq!(search_all(&conn, "預算").len(), 1);
+    }
+
+    #[test]
+    fn test_concurrent_open_rebuilds_index_once() {
+        let tmp = NamedTempFile::new().unwrap();
+        let old = Connection::open(tmp.path()).unwrap();
+        old.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+        old.execute_batch(LEGACY_SCHEMA).unwrap();
+        // Hold the write lock so both connections see the old version and
+        // then queue for the lock.
+        old.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        let barrier = Arc::new(Barrier::new(3));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let path = tmp.path().to_path_buf();
+                let barrier = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    let conn = Connection::open(&path).unwrap();
+                    conn.busy_timeout(Duration::from_secs(5)).unwrap();
+                    barrier.wait();
+                    migrate_fts(&conn).unwrap()
+                })
+            })
+            .collect();
+        barrier.wait();
+        thread::sleep(Duration::from_millis(200));
+        old.execute_batch("COMMIT").unwrap();
+
+        let rebuilds = handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(|&rebuilt| rebuilt)
+            .count();
+        assert_eq!(rebuilds, 1);
+
+        let conn = open_db(tmp.path()).unwrap();
         assert_eq!(search_all(&conn, "預算").len(), 1);
     }
 
