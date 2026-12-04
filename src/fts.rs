@@ -26,6 +26,7 @@ fn is_unspaced_script(c: char) -> bool {
         | '\u{F900}'..='\u{FAFF}' // CJK Compatibility Ideographs
         | '\u{FF66}'..='\u{FF9F}' // Halfwidth Katakana
         | '\u{20000}'..='\u{2FA1F}' // CJK Extension B and later, Compatibility Supplement
+        | '\u{30000}'..='\u{323AF}' // CJK Extensions G, H
     )
 }
 
@@ -212,6 +213,7 @@ mod tests {
             ("ｶﾀﾛｸﾞ", &["ｶ", "ﾀ", "ﾛ", "ｸ", "ﾞ"][..]),
             ("ㇰㇱ", &["ㇰ", "ㇱ"][..]),
             ("𠮷𠮷", &["𠮷", "𠮷"][..]),
+            ("𰀀𰀁の\u{31350}", &["𰀀", "𰀁", "の", "\u{31350}"][..]),
             ("ＡＰＩを使う", &["API", "を", "使", "う"][..]),
             ("Ｒ６ＥＸＣＥＬ１０", &["R6EXCEL10"][..]),
         ] {
