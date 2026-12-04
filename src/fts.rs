@@ -6,6 +6,11 @@
 //! ([`index_text`]) and when a query is built ([`match_query`]). A CJK word in
 //! a query becomes an FTS5 phrase of single-character tokens, which is an exact
 //! substring match. Other text is left alone, so Porter stemming still applies.
+//!
+//! Fullwidth digits and Latin letters (`ＡＰＩ`, `１０`), common in Japanese
+//! text, are folded to ASCII on both sides so they match their halfwidth forms.
+//! Fullwidth symbols are not folded: the tokenizer already treats them as
+//! separators, and folding them in a query would turn `＂` or `＊` into syntax.
 
 use std::borrow::Cow;
 
@@ -24,9 +29,27 @@ fn is_unspaced_script(c: char) -> bool {
     )
 }
 
-/// Text to store in the FTS index: each CJK character becomes its own token.
+/// Fullwidth digits and Latin letters (U+FF10-FF19, FF21-FF3A, FF41-FF5A).
+fn is_fullwidth_alnum(c: char) -> bool {
+    matches!(c, '\u{FF10}'..='\u{FF19}' | '\u{FF21}'..='\u{FF3A}' | '\u{FF41}'..='\u{FF5A}')
+}
+
+/// Map a fullwidth digit or Latin letter to ASCII; other characters unchanged.
+fn fold_fullwidth(c: char) -> char {
+    if is_fullwidth_alnum(c) {
+        char::from_u32(c as u32 - 0xFEE0).unwrap_or(c)
+    } else {
+        c
+    }
+}
+
+/// Text to store in the FTS index: each CJK character becomes its own token
+/// and fullwidth alphanumerics become ASCII.
 pub fn index_text(s: &str) -> Cow<'_, str> {
-    if !s.chars().any(is_unspaced_script) {
+    if !s
+        .chars()
+        .any(|c| is_unspaced_script(c) || is_fullwidth_alnum(c))
+    {
         return Cow::Borrowed(s);
     }
     let mut out = String::with_capacity(s.len() * 2);
@@ -36,15 +59,19 @@ pub fn index_text(s: &str) -> Cow<'_, str> {
             out.push(c);
             out.push(' ');
         } else {
-            out.push(c);
+            out.push(fold_fullwidth(c));
         }
     }
     Cow::Owned(out)
 }
 
 /// Build an FTS5 MATCH expression from a user query.
+///
+/// Fullwidth alphanumerics are folded first, so the query means the same as
+/// if it had been typed in halfwidth (`ＯＲ` acts as `OR`).
 pub fn match_query(query: &str) -> String {
-    let escaped = escape_fts_query(query);
+    let folded: String = query.chars().map(fold_fullwidth).collect();
+    let escaped = escape_fts_query(&folded);
     let mut out = String::with_capacity(escaped.len() * 2);
     let mut in_quote = false;
     let mut in_run = false; // inside an unquoted CJK run we opened a phrase for
@@ -153,11 +180,23 @@ mod tests {
             ("ｶﾀﾛｸﾞ", &["ｶ", "ﾀ", "ﾛ", "ｸ", "ﾞ"][..]),
             ("ㇰㇱ", &["ㇰ", "ㇱ"][..]),
             ("𠮷𠮷", &["𠮷", "𠮷"][..]),
+            ("ＡＰＩを使う", &["API", "を", "使", "う"][..]),
+            ("Ｒ６ＥＸＣＥＬ１０", &["R6EXCEL10"][..]),
         ] {
             assert_eq!(
                 index_text(text).split_whitespace().collect::<Vec<_>>(),
                 tokens
             );
         }
+    }
+
+    #[test]
+    fn fullwidth_alphanumerics_fold_to_ascii() {
+        assert_eq!(index_text("ＡＢＣｘｙｚ０９"), "ABCxyz09");
+        // Fullwidth symbols and the ideographic space are left alone.
+        assert_eq!(index_text("Ａ＃＂\u{3000}"), "A＃＂\u{3000}");
+        assert_eq!(match_query("ＡＰＩ"), "\"API\"");
+        assert_eq!(match_query("ＡＰＩ設定"), "\"API 設  定 \"");
+        assert_eq!(match_query("ｒｕｓｔ ＯＲ ｐｙｔｈｏｎ"), "rust OR python");
     }
 }

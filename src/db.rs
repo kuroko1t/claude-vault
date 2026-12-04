@@ -893,6 +893,36 @@ mod tests {
     }
 
     #[test]
+    fn test_fullwidth_and_halfwidth_alphanumerics_match() {
+        let (conn, _tmp) = db_with(&[
+            "ＡＰＩキーを設定した",
+            "the API is ready",
+            "ｍｄファイルを１０個",
+            "R6EXCEL report",
+        ]);
+        for (q, n) in [
+            ("API", 2),
+            ("ＡＰＩ", 2),
+            ("api", 2),
+            ("ＡＰＩキー", 1),
+            ("APIキー", 1),
+            ("キーを設定", 1),
+            ("md", 1),
+            ("10", 1),
+            ("１０個", 1),
+            ("Ｒ６ＥＸＣＥＬ", 1),
+            ("\"the ＡＰＩ\"", 1),
+        ] {
+            assert_eq!(search_all(&conn, q).len(), n, "query {q}");
+        }
+        // Results show the stored text, not the folded index text.
+        assert_eq!(
+            search_all(&conn, "APIキー")[0].content,
+            "ＡＰＩキーを設定した"
+        );
+    }
+
+    #[test]
     fn test_mixed_token_and_explicit_syntax() {
         let (conn, _tmp) = db_with(&["SRM預算對照", "只有月結", "unrelated"]);
         assert_eq!(search_all(&conn, "SRM預算").len(), 1);
