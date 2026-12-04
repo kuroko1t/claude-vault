@@ -80,6 +80,11 @@ pub fn match_query(query: &str) -> String {
         if in_run && !cjk {
             out.push('"');
             in_run = false;
+            // FTS5 reads `""` as an escaped quote, which would join this
+            // phrase and the next quoted string into one phrase.
+            if c == '"' {
+                out.push(' ');
+            }
         }
         if c == '"' {
             in_quote = !in_quote;
@@ -92,6 +97,10 @@ pub fn match_query(query: &str) -> String {
             if in_run {
                 out.push(' ');
             } else {
+                // Same as above, for a quoted string just before the run.
+                if out.ends_with('"') {
+                    out.push(' ');
+                }
                 out.push('"');
                 in_run = true;
             }
@@ -149,6 +158,23 @@ mod tests {
     #[test]
     fn explicit_quotes_are_spaced_not_double_wrapped() {
         assert_eq!(match_query("\"預算\" OR x"), "\" 預  算 \" OR x");
+    }
+
+    #[test]
+    fn cjk_run_next_to_a_quoted_string_stays_a_separate_phrase() {
+        for (query, expected) in [
+            ("\"docker\"設定", "\"docker\" \"設 定\""),
+            ("設定\"docker\"", "\"設 定\" \"docker\""),
+            ("預算\"foo\"", "\"預 算\" \"foo\""),
+            ("\"a\"設定\"b\"", "\"a\" \"設 定\" \"b\""),
+            ("\"設定\"変更", "\" 設  定 \" \"変 更\""),
+            ("\"docker\" 設定", "\"docker\" \"設 定\""),
+            // Without CJK the query passes through as before.
+            ("foo\"bar\"", "foo\"bar\""),
+            ("\"a\"\"b\"", "\"a\"\"b\""),
+        ] {
+            assert_eq!(match_query(query), expected, "query: {query}");
+        }
     }
 
     #[test]

@@ -960,6 +960,15 @@ mod tests {
     }
 
     #[test]
+    fn test_quoted_string_next_to_cjk_is_a_separate_term() {
+        let (conn, _tmp) = db_with(&["docker の設定を変更", "設定 only", "docker only"]);
+        for q in ["\"docker\"設定", "設定\"docker\"", "\"docker\" 設定"] {
+            assert_eq!(search_all(&conn, q).len(), 1, "query: {q}");
+        }
+        assert_eq!(search_all(&conn, "\"設定\"変更").len(), 1);
+    }
+
+    #[test]
     fn test_deleted_session_not_searchable() {
         let (conn, _tmp) = db_with(&["本月預算對照表", "english words"]);
         delete_session(&conn, "s1").unwrap();
