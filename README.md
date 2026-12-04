@@ -60,7 +60,7 @@ Messages: 94562
 ## Features
 
 - **FTS5 full-text search** with Porter stemming (e.g. "running" matches "run")
-- **CJK substring search** — Chinese, Japanese, and Korean text matches on any substring (e.g. "預算")
+- **CJK substring search** — Chinese, Japanese, and Korean text matches on any substring (e.g. "預算"); fullwidth letters and digits match their halfwidth forms (e.g. "ＡＰＩ" finds "API")
 - **Automatic archiving** via Claude Code hooks (PreCompact + SessionEnd)
 - **Noise filtering** — strips tool results, system tags, and meta messages
 - **UUID deduplication** — safe to re-import; duplicates are skipped
@@ -94,6 +94,12 @@ cargo install claude-vault
 ```bash
 cargo install --path .
 ```
+
+### Upgrading to 0.1.6
+
+0.1.6 changes how the search index is built, so the first command after upgrading rebuilds it once. This prints a notice and can take a while on a large database (about 15 seconds for 500,000 messages); other commands started meanwhile wait for it. Because CJK text is now indexed one character per token, result ranking can change, and `NEAR` and `NOT` apply to those per-character tokens.
+
+If you go back to an older version, CJK searches no longer match substrings, and the next run of 0.1.6 or later rebuilds the index again. A read-only database is not rebuilt; it is searched with its old index and a warning.
 
 ## Quick Start
 
@@ -245,7 +251,7 @@ Once configured, conversations are archived automatically with no manual steps.
 
 1. **Parse** — Reads each JSONL record, extracts `user` and `assistant` messages
 2. **Filter** — Removes system-injected noise (see below)
-3. **Store** — Inserts into SQLite with UUID-based dedup; FTS5 index is updated via triggers
+3. **Store** — Inserts into SQLite with UUID-based dedup and adds each message to the FTS5 index, with CJK characters split into separate tokens (a trigger removes deleted messages from the index)
 
 ### Noise Filtering
 
@@ -281,16 +287,29 @@ CREATE TABLE messages (
 );
 
 CREATE UNIQUE INDEX idx_messages_uuid ON messages(uuid) WHERE uuid IS NOT NULL;
+CREATE INDEX idx_messages_session ON messages(session_id, id);
 
+-- Per-file import progress, so `import` only reads new bytes
+CREATE TABLE import_state (
+    path       TEXT PRIMARY KEY,
+    size       INTEGER NOT NULL,
+    mtime_ns   INTEGER NOT NULL,
+    offset     INTEGER NOT NULL,
+    session_id TEXT
+);
+
+-- Contentless index (rowid = messages.id); text is read from messages
 CREATE VIRTUAL TABLE messages_fts USING fts5(
-    content, content_rowid='id', content='messages',
+    content, content='', contentless_delete=1,
     tokenize='porter unicode61'
 );
 ```
 
 Default database location: `~/.local/share/claude-vault/vault.db`
 
-SQLite is configured with WAL mode and a 5-second busy timeout for safe concurrent access.
+SQLite is configured with WAL mode and a 5-second busy timeout for safe concurrent access. While the search index is being rebuilt, other processes wait up to 2 minutes for it.
+
+The search index version is stored in `PRAGMA user_version`.
 
 </details>
 
