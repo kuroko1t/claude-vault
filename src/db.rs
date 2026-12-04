@@ -235,6 +235,8 @@ pub fn set_import_state(conn: &Connection, path: &str, state: &ImportState) -> R
     Ok(())
 }
 
+/// Insert a message and its FTS row. Callers that need the two writes to be
+/// atomic must run this inside their own transaction (the importer does).
 pub fn insert_message(
     conn: &Connection,
     session_id: &str,
@@ -253,18 +255,13 @@ pub fn insert_message(
         }
     }
 
-    // The message and its FTS row are written together so they cannot diverge.
-    let tx = conn.unchecked_transaction()?;
-    tx.prepare_cached(
+    conn.prepare_cached(
         "INSERT INTO messages (session_id, uuid, role, content, timestamp)
          VALUES (?1, ?2, ?3, ?4, ?5)",
     )?
     .execute(params![session_id, uuid, role, content, timestamp])?;
-    tx.execute(
-        "INSERT INTO messages_fts(rowid, content) VALUES (?1, ?2)",
-        params![tx.last_insert_rowid(), fts::index_text(content)],
-    )?;
-    tx.commit()?;
+    conn.prepare_cached("INSERT INTO messages_fts(rowid, content) VALUES (?1, ?2)")?
+        .execute(params![conn.last_insert_rowid(), fts::index_text(content)])?;
     Ok(true)
 }
 
