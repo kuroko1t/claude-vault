@@ -813,6 +813,32 @@ mod tests {
     }
 
     #[test]
+    fn test_japanese_mixed_script_search() {
+        let (conn, _tmp) = db_with(&[
+            "東京都のデータベースを取り込み済み",
+            "ｶﾀｶﾅのﾃﾞｰﾀﾍﾞｰｽ",
+            "各々testを実行",
+            "𠮷𠮷野家",
+        ]);
+        for q in [
+            "取り込み",
+            "ベース",
+            "京都",
+            "スを取",
+            "ﾃﾞｰﾀ",
+            "ﾍﾞｰｽ",
+            "各々",
+            "test",
+            "𠮷野",
+        ] {
+            assert_eq!(search_all(&conn, q).len(), 1, "query {q}");
+        }
+        for q in ["取り込む", "大阪", "ﾃﾞｰﾀﾍﾞｰｽ化"] {
+            assert!(search_all(&conn, q).is_empty(), "query {q}");
+        }
+    }
+
+    #[test]
     fn test_mixed_token_and_explicit_syntax() {
         let (conn, _tmp) = db_with(&["SRM預算對照", "只有月結", "unrelated"]);
         assert_eq!(search_all(&conn, "SRM預算").len(), 1);

@@ -12,11 +12,15 @@ use std::borrow::Cow;
 /// Characters from scripts that are written without spaces between words.
 fn is_unspaced_script(c: char) -> bool {
     matches!(c,
-        '\u{3040}'..='\u{30FF}' // Hiragana, Katakana
+        '\u{3005}'..='\u{3007}' // 々 〆 〇
+        | '\u{3040}'..='\u{30FF}' // Hiragana, Katakana
+        | '\u{31F0}'..='\u{31FF}' // Katakana Phonetic Extensions
         | '\u{3400}'..='\u{4DBF}' // CJK Extension A
         | '\u{4E00}'..='\u{9FFF}' // CJK Unified Ideographs
         | '\u{AC00}'..='\u{D7AF}' // Hangul syllables
         | '\u{F900}'..='\u{FAFF}' // CJK Compatibility Ideographs
+        | '\u{FF66}'..='\u{FF9F}' // Halfwidth Katakana
+        | '\u{20000}'..='\u{2FA1F}' // CJK Extension B and later, Compatibility Supplement
     )
 }
 
@@ -140,5 +144,20 @@ mod tests {
         );
         let t = index_text("設定を変更");
         assert_eq!(t.split_whitespace().count(), 5);
+    }
+
+    #[test]
+    fn index_text_splits_japanese_marks_and_rare_kana() {
+        for (text, tokens) in [
+            ("人々test", &["人", "々", "test"][..]),
+            ("ｶﾀﾛｸﾞ", &["ｶ", "ﾀ", "ﾛ", "ｸ", "ﾞ"][..]),
+            ("ㇰㇱ", &["ㇰ", "ㇱ"][..]),
+            ("𠮷𠮷", &["𠮷", "𠮷"][..]),
+        ] {
+            assert_eq!(
+                index_text(text).split_whitespace().collect::<Vec<_>>(),
+                tokens
+            );
+        }
     }
 }
