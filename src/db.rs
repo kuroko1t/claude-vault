@@ -49,6 +49,12 @@ fn init_schema(conn: &Connection) -> Result<()> {
     if fts_up_to_date(conn)? {
         return create_schema(conn);
     }
+    // Either this process rebuilds the index or it waits for another one that
+    // is already doing so; both can take a while on a large database. A new,
+    // empty database is set up instantly, so it stays quiet.
+    if has_messages(conn)? {
+        eprintln!("Updating search index (one-time, may take a while)...");
+    }
     // Another process may be creating the schema or rebuilding the index and
     // hold the write lock for longer than BUSY_TIMEOUT; wait for it.
     conn.busy_timeout(MIGRATION_BUSY_TIMEOUT)?;
@@ -130,9 +136,6 @@ fn migrate_fts(conn: &Connection) -> Result<bool> {
     }
 
     let message_count: i64 = tx.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
-    if message_count > 0 {
-        eprintln!("Rebuilding FTS index for CJK search ({message_count} messages)...");
-    }
 
     tx.execute_batch(
         "
@@ -167,9 +170,27 @@ fn migrate_fts(conn: &Connection) -> Result<bool> {
     tx.commit()?;
 
     if message_count > 0 {
-        eprintln!("FTS index rebuilt.");
+        eprintln!("Search index rebuilt ({message_count} messages).");
     }
     Ok(true)
+}
+
+/// Whether the database already holds messages. Reads only, so it does not
+/// wait for a connection that holds the write lock.
+fn has_messages(conn: &Connection) -> Result<bool> {
+    let table_exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !table_exists {
+        return Ok(false);
+    }
+    Ok(
+        conn.query_row("SELECT EXISTS(SELECT 1 FROM messages)", [], |row| {
+            row.get(0)
+        })?,
+    )
 }
 
 /// Releases before the CJK index recreate their `messages_ai`/`messages_au`
@@ -723,6 +744,19 @@ mod tests {
     #[test]
     fn test_open_and_init() {
         let (_conn, _tmp) = setup_db();
+    }
+
+    #[test]
+    fn test_has_messages() {
+        let tmp = NamedTempFile::new().unwrap();
+        let raw = Connection::open(tmp.path()).unwrap();
+        assert!(!has_messages(&raw).unwrap());
+        drop(raw);
+
+        let (conn, _tmp) = db_with(&[]);
+        assert!(!has_messages(&conn).unwrap());
+        let (conn, _tmp) = db_with(&["hello"]);
+        assert!(has_messages(&conn).unwrap());
     }
 
     #[test]
