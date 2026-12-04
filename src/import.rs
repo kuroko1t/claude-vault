@@ -676,6 +676,26 @@ mod tests {
     }
 
     #[test]
+    fn test_imported_japanese_is_searchable_by_substring() {
+        let (conn, _tmp) = setup_db();
+
+        let mut jsonl = NamedTempFile::new().unwrap();
+        writeln!(
+            jsonl,
+            r#"{{"type":"user","sessionId":"s1","uuid":"u1","timestamp":"2024-01-01T00:00:00Z","message":{{"role":"user","content":"SQLiteの設定を取り込み"}}}}"#
+        )
+        .unwrap();
+
+        let stats = import_jsonl_file(&conn, jsonl.path(), "proj").unwrap();
+        assert_eq!(stats.imported, 1);
+        assert_eq!(stats.errors, 0);
+        for q in ["設定", "取り込み", "sqlite"] {
+            let results = db::search(&conn, q, 10, None, None, None, None).unwrap();
+            assert_eq!(results.len(), 1, "query {q}");
+        }
+    }
+
+    #[test]
     fn test_import_no_uuid() {
         let (conn, _tmp) = setup_db();
 

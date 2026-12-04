@@ -1,7 +1,9 @@
+use crate::fts;
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::Duration;
 
 /// Convert project directory names like "-home-murou-ghq-github-com-user-repo" to "user/repo"
 pub fn format_project_name(raw: &str) -> String {
@@ -34,9 +36,9 @@ pub fn open_db(path: &Path) -> Result<Connection> {
 
     conn.execute_batch(
         "PRAGMA journal_mode=WAL;
-         PRAGMA busy_timeout=5000;
          PRAGMA foreign_keys=ON;",
     )?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
 
     init_schema(&conn)?;
 
@@ -44,6 +46,18 @@ pub fn open_db(path: &Path) -> Result<Connection> {
 }
 
 fn init_schema(conn: &Connection) -> Result<()> {
+    if fts_up_to_date(conn)? {
+        return create_schema(conn);
+    }
+    // Another process may be creating the schema or rebuilding the index and
+    // hold the write lock for longer than BUSY_TIMEOUT; wait for it.
+    conn.busy_timeout(MIGRATION_BUSY_TIMEOUT)?;
+    let result = create_schema(conn);
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    result
+}
+
+fn create_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "
         CREATE TABLE IF NOT EXISTS sessions (
@@ -82,79 +96,99 @@ fn init_schema(conn: &Connection) -> Result<()> {
         ",
     )?;
 
-    // Create FTS table with Porter stemming, or migrate from old schema
     migrate_fts(conn)?;
-
-    conn.execute_batch(
-        "
-        CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
-            INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
-        END;
-
-        CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
-            INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', old.id, old.content);
-        END;
-
-        CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
-            INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', old.id, old.content);
-            INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
-        END;
-        ",
-    )?;
     Ok(())
 }
 
-/// Ensure the FTS table uses Porter stemming tokenizer.
-/// Migrates from the old tokenizer if needed.
-fn migrate_fts(conn: &Connection) -> Result<()> {
-    let fts_exists: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages_fts')",
+/// How long a statement waits for a lock held by another connection.
+const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
+
+/// How long to wait for locks while opening a database whose FTS index is out
+/// of date. Rebuilding the index of a large database takes well over
+/// `BUSY_TIMEOUT`.
+const MIGRATION_BUSY_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Bump when the tokenization rule or FTS schema changes; stored in
+/// `PRAGMA user_version`. Databases from older versions (0) are reindexed.
+const FTS_INDEX_VERSION: i64 = 1;
+
+/// Bring the FTS index up to `FTS_INDEX_VERSION`, rebuilding it from `messages`
+/// if needed. The index is contentless and holds `fts::index_text(content)`;
+/// inserts write to it from Rust, deletes are handled by a trigger.
+/// Returns whether this call rebuilt the index.
+fn migrate_fts(conn: &Connection) -> Result<bool> {
+    if fts_up_to_date(conn)? {
+        return Ok(false);
+    }
+
+    // Take the write lock first and check again: another connection may have
+    // rebuilt the index while we were waiting for it.
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if fts_up_to_date(&tx)? {
+        tx.commit()?;
+        return Ok(false);
+    }
+
+    let message_count: i64 = tx.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
+    if message_count > 0 {
+        eprintln!("Rebuilding FTS index for CJK search ({message_count} messages)...");
+    }
+
+    tx.execute_batch(
+        "
+        DROP TRIGGER IF EXISTS messages_ai;
+        DROP TRIGGER IF EXISTS messages_ad;
+        DROP TRIGGER IF EXISTS messages_au;
+        DROP TABLE IF EXISTS messages_fts;
+
+        CREATE VIRTUAL TABLE messages_fts USING fts5(
+            content,
+            content='',
+            contentless_delete=1,
+            tokenize='porter unicode61'
+        );
+
+        CREATE TRIGGER messages_ad AFTER DELETE ON messages BEGIN
+            DELETE FROM messages_fts WHERE rowid = old.id;
+        END;
+        ",
+    )?;
+    {
+        let mut read = tx.prepare("SELECT id, content FROM messages")?;
+        let mut write = tx.prepare("INSERT INTO messages_fts(rowid, content) VALUES (?1, ?2)")?;
+        let mut rows = read.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let content: String = row.get(1)?;
+            write.execute(params![id, fts::index_text(&content)])?;
+        }
+    }
+    tx.execute_batch(&format!("PRAGMA user_version = {FTS_INDEX_VERSION}"))?;
+    tx.commit()?;
+
+    if message_count > 0 {
+        eprintln!("FTS index rebuilt.");
+    }
+    Ok(true)
+}
+
+/// Releases before the CJK index recreate their `messages_ai`/`messages_au`
+/// triggers whenever they open the database. If one did, rows it inserted
+/// were indexed without per-character splitting, so the index is rebuilt
+/// (which also drops those triggers) even though `user_version` is current.
+fn fts_up_to_date(conn: &Connection) -> Result<bool> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version != FTS_INDEX_VERSION {
+        return Ok(false);
+    }
+    let legacy_triggers: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'trigger'
+            AND (name IN ('messages_ai', 'messages_au')
+                 OR (name = 'messages_ad' AND sql LIKE '%''delete''%')))",
         [],
         |row| row.get(0),
     )?;
-
-    if fts_exists {
-        // Check if the FTS table already uses porter tokenizer
-        let create_sql: String = conn.query_row(
-            "SELECT sql FROM sqlite_master WHERE type='table' AND name='messages_fts'",
-            [],
-            |row| row.get(0),
-        )?;
-
-        if create_sql.contains("porter") {
-            return Ok(());
-        }
-
-        // Old schema — drop and recreate with porter tokenizer
-        eprintln!("Migrating FTS index to Porter stemming tokenizer...");
-        conn.execute_batch(
-            "
-            DROP TRIGGER IF EXISTS messages_ai;
-            DROP TRIGGER IF EXISTS messages_ad;
-            DROP TRIGGER IF EXISTS messages_au;
-            DROP TABLE messages_fts;
-            ",
-        )?;
-    }
-
-    conn.execute_batch(
-        "
-        CREATE VIRTUAL TABLE messages_fts USING fts5(
-            content,
-            content_rowid='id',
-            content='messages',
-            tokenize='porter unicode61'
-        );
-        ",
-    )?;
-
-    // If migrating from old schema, rebuild the index from existing messages
-    if fts_exists {
-        conn.execute_batch("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")?;
-        eprintln!("FTS index rebuilt with Porter stemming.");
-    }
-
-    Ok(())
+    Ok(!legacy_triggers)
 }
 
 pub fn upsert_session(
@@ -248,6 +282,8 @@ pub fn set_import_state(conn: &Connection, path: &str, state: &ImportState) -> R
     Ok(())
 }
 
+/// Insert a message and its FTS row. Callers that need the two writes to be
+/// atomic must run this inside their own transaction (the importer does).
 pub fn insert_message(
     conn: &Connection,
     session_id: &str,
@@ -271,6 +307,8 @@ pub fn insert_message(
          VALUES (?1, ?2, ?3, ?4, ?5)",
     )?
     .execute(params![session_id, uuid, role, content, timestamp])?;
+    conn.prepare_cached("INSERT INTO messages_fts(rowid, content) VALUES (?1, ?2)")?
+        .execute(params![conn.last_insert_rowid(), fts::index_text(content)])?;
     Ok(true)
 }
 
@@ -280,25 +318,6 @@ pub struct SearchResult {
     pub role: String,
     pub content: String,
     pub timestamp: Option<String>,
-}
-
-/// Escape a query string for safe use in FTS5 MATCH.
-/// Wraps each token in double quotes to prevent FTS5 operator interpretation.
-fn escape_fts_query(query: &str) -> String {
-    // If the user already used explicit FTS5 syntax (AND, OR, NOT, quotes), pass through
-    if query.contains('"')
-        || query.contains(" AND ")
-        || query.contains(" OR ")
-        || query.contains(" NOT ")
-    {
-        return query.to_string();
-    }
-    // Otherwise, quote each whitespace-separated token
-    query
-        .split_whitespace()
-        .map(|token| format!("\"{}\"", token.replace('"', "\"\"")))
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 /// Normalize a project filter so that "user/repo" also matches raw dir names like
@@ -317,7 +336,7 @@ pub fn search(
     since: Option<&str>,
     until: Option<&str>,
 ) -> Result<Vec<SearchResult>> {
-    let escaped = escape_fts_query(query);
+    let escaped = fts::match_query(query);
     if escaped.is_empty() {
         return Ok(vec![]);
     }
@@ -691,6 +710,8 @@ pub fn verify(conn: &Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
     use tempfile::NamedTempFile;
 
     fn setup_db() -> (Connection, NamedTempFile) {
@@ -781,6 +802,231 @@ mod tests {
         let results = search(&conn, "configuration", 10, None, None, None, None).unwrap();
         assert_eq!(results.len(), 1);
         assert!(results[0].content.contains("configure"));
+    }
+
+    fn search_all(conn: &Connection, q: &str) -> Vec<SearchResult> {
+        search(conn, q, 100, None, None, None, None).unwrap()
+    }
+
+    fn db_with(messages: &[&str]) -> (Connection, NamedTempFile) {
+        let (conn, tmp) = setup_db();
+        upsert_session(&conn, "s1", "proj", None).unwrap();
+        for (i, m) in messages.iter().enumerate() {
+            insert_message(&conn, "s1", Some(&format!("u{i}")), "user", m, None).unwrap();
+        }
+        (conn, tmp)
+    }
+
+    #[test]
+    fn test_chinese_substring_search() {
+        let (conn, _tmp) = db_with(&["本月預算對照表已完成"]);
+        for q in ["預算", "對照表", "算對"] {
+            assert_eq!(search_all(&conn, q).len(), 1, "query {q}");
+        }
+        assert!(search_all(&conn, "預估").is_empty());
+    }
+
+    #[test]
+    fn test_japanese_substring_search() {
+        let (conn, _tmp) = db_with(&["データベースの設定を変更"]);
+        assert_eq!(search_all(&conn, "設定").len(), 1);
+    }
+
+    #[test]
+    fn test_japanese_mixed_script_search() {
+        let (conn, _tmp) = db_with(&[
+            "東京都のデータベースを取り込み済み",
+            "ｶﾀｶﾅのﾃﾞｰﾀﾍﾞｰｽ",
+            "各々testを実行",
+            "𠮷𠮷野家",
+        ]);
+        for q in [
+            "取り込み",
+            "ベース",
+            "京都",
+            "スを取",
+            "ﾃﾞｰﾀ",
+            "ﾍﾞｰｽ",
+            "各々",
+            "test",
+            "𠮷野",
+        ] {
+            assert_eq!(search_all(&conn, q).len(), 1, "query {q}");
+        }
+        for q in ["取り込む", "大阪", "ﾃﾞｰﾀﾍﾞｰｽ化"] {
+            assert!(search_all(&conn, q).is_empty(), "query {q}");
+        }
+    }
+
+    #[test]
+    fn test_mixed_token_and_explicit_syntax() {
+        let (conn, _tmp) = db_with(&["SRM預算對照", "只有月結", "unrelated"]);
+        assert_eq!(search_all(&conn, "SRM預算").len(), 1);
+        assert_eq!(search_all(&conn, "預算 OR 月結").len(), 2);
+    }
+
+    #[test]
+    fn test_deleted_session_not_searchable() {
+        let (conn, _tmp) = db_with(&["本月預算對照表", "english words"]);
+        delete_session(&conn, "s1").unwrap();
+        assert!(search_all(&conn, "預算").is_empty());
+        assert!(search_all(&conn, "english").is_empty());
+    }
+
+    /// A database as written by releases before the CJK index, with one message.
+    const LEGACY_SCHEMA: &str = "
+        CREATE TABLE sessions (
+            session_id TEXT PRIMARY KEY, project TEXT NOT NULL, started_at TEXT,
+            imported_at TEXT NOT NULL DEFAULT (datetime('now')));
+        CREATE TABLE messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, uuid TEXT,
+            role TEXT NOT NULL, content TEXT NOT NULL, timestamp TEXT);
+        CREATE VIRTUAL TABLE messages_fts USING fts5(
+            content, content_rowid='id', content='messages', tokenize='porter unicode61');
+        CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN
+            INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
+        END;
+        CREATE TRIGGER messages_ad AFTER DELETE ON messages BEGIN
+            INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', old.id, old.content);
+        END;
+        CREATE TRIGGER messages_au AFTER UPDATE ON messages BEGIN
+            INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', old.id, old.content);
+            INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
+        END;
+        INSERT INTO sessions(session_id, project) VALUES ('s1', 'proj');
+        INSERT INTO messages(session_id, uuid, role, content)
+            VALUES ('s1', 'u1', 'user', '本月預算對照表 running');
+    ";
+
+    #[test]
+    fn test_migrates_legacy_porter_index() {
+        let tmp = NamedTempFile::new().unwrap();
+        {
+            let old = Connection::open(tmp.path()).unwrap();
+            old.execute_batch(LEGACY_SCHEMA).unwrap();
+            let hits: i64 = old
+                .query_row(
+                    "SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH '預算'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(hits, 0, "legacy index cannot find the substring");
+        }
+
+        let conn = open_db(tmp.path()).unwrap();
+        assert_eq!(search_all(&conn, "預算").len(), 1);
+        assert_eq!(search_all(&conn, "run").len(), 1);
+
+        // Reopening must not reindex: a row removed from the index stays removed.
+        conn.execute("DELETE FROM messages_fts WHERE rowid = 1", [])
+            .unwrap();
+        drop(conn);
+        let conn = open_db(tmp.path()).unwrap();
+        assert!(search_all(&conn, "預算").is_empty());
+        insert_message(&conn, "s1", Some("u2"), "user", "新預算", None).unwrap();
+        assert_eq!(search_all(&conn, "預算").len(), 1);
+    }
+
+    #[test]
+    fn test_concurrent_open_rebuilds_index_once() {
+        let tmp = NamedTempFile::new().unwrap();
+        let old = Connection::open(tmp.path()).unwrap();
+        old.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+        old.execute_batch(LEGACY_SCHEMA).unwrap();
+        // Hold the write lock so both connections see the old version and
+        // then queue for the lock.
+        old.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        let barrier = Arc::new(Barrier::new(3));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let path = tmp.path().to_path_buf();
+                let barrier = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    let conn = Connection::open(&path).unwrap();
+                    conn.busy_timeout(Duration::from_secs(5)).unwrap();
+                    barrier.wait();
+                    migrate_fts(&conn).unwrap()
+                })
+            })
+            .collect();
+        barrier.wait();
+        thread::sleep(Duration::from_millis(200));
+        old.execute_batch("COMMIT").unwrap();
+
+        let rebuilds = handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(|&rebuilt| rebuilt)
+            .count();
+        assert_eq!(rebuilds, 1);
+
+        let conn = open_db(tmp.path()).unwrap();
+        assert_eq!(search_all(&conn, "預算").len(), 1);
+    }
+
+    #[test]
+    fn test_open_waits_for_a_long_rebuild_by_another_connection() {
+        let tmp = NamedTempFile::new().unwrap();
+        let old = Connection::open(tmp.path()).unwrap();
+        old.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+        old.execute_batch(LEGACY_SCHEMA).unwrap();
+        // Stand-in for a rebuild that holds the write lock past BUSY_TIMEOUT.
+        old.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let holder = thread::spawn(move || {
+            thread::sleep(BUSY_TIMEOUT + Duration::from_millis(500));
+            old.execute_batch("COMMIT").unwrap();
+        });
+
+        let conn = open_db(tmp.path()).unwrap();
+        holder.join().unwrap();
+        assert_eq!(search_all(&conn, "預算").len(), 1);
+        let timeout: i64 = conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(timeout, BUSY_TIMEOUT.as_millis() as i64);
+    }
+
+    #[test]
+    fn test_reindexes_after_legacy_release_reopened_db() {
+        let tmp = NamedTempFile::new().unwrap();
+        let conn = open_db(tmp.path()).unwrap();
+        upsert_session(&conn, "s1", "proj", None).unwrap();
+        insert_message(&conn, "s1", Some("u1"), "user", "本月預算對照表", None).unwrap();
+
+        // What an older release does on open and import: recreate its
+        // triggers (messages_ad already exists) and insert raw content.
+        conn.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+                INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
+             END;
+             CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
+                INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', old.id, old.content);
+                INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
+             END;
+             INSERT INTO messages(session_id, uuid, role, content)
+                VALUES ('s1', 'u2', 'user', '新的預算計畫');",
+        )
+        .unwrap();
+        assert_eq!(search_all(&conn, "預算").len(), 1);
+        drop(conn);
+
+        let conn = open_db(tmp.path()).unwrap();
+        assert_eq!(search_all(&conn, "預算").len(), 2);
+        let triggers: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(triggers, ["messages_ad"]);
+
+        // Inserts after the rebuild are indexed once, by Rust only.
+        insert_message(&conn, "s1", Some("u3"), "user", "預算 again", None).unwrap();
+        assert_eq!(search_all(&conn, "預算").len(), 3);
+        assert!(!migrate_fts(&conn).unwrap());
     }
 
     #[test]
