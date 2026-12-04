@@ -1,6 +1,8 @@
 use crate::fts;
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{
+    params, Connection, DatabaseName, OptionalExtension, Transaction, TransactionBehavior,
+};
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
@@ -48,6 +50,15 @@ pub fn open_db(path: &Path) -> Result<Connection> {
 fn init_schema(conn: &Connection) -> Result<()> {
     if fts_up_to_date(conn)? {
         return create_schema(conn);
+    }
+    // The file or its directory cannot be written. Leave the schema as it is
+    // so that reading still works; `search` then queries the old index.
+    if conn.is_readonly(DatabaseName::Main)? {
+        eprintln!(
+            "Warning: the database is read-only, so its search index cannot be updated; \
+             searching the old index (CJK text matches only as it did before 0.1.6)."
+        );
+        return Ok(());
     }
     // Either this process rebuilds the index or it waits for another one that
     // is already doing so; both can take a while on a large database. A new,
@@ -387,7 +398,13 @@ pub fn search_with(
     filter: &SearchFilter,
     mut keep: impl FnMut(&mut SearchResult) -> bool,
 ) -> Result<Vec<SearchResult>> {
-    let escaped = fts::match_query(query);
+    // A read-only database may still have the index of an older release.
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let escaped = if version < FTS_INDEX_VERSION {
+        fts::legacy_match_query(query)
+    } else {
+        fts::match_query(query)
+    };
     if escaped.is_empty() || limit == 0 {
         return Ok(vec![]);
     }
@@ -1000,6 +1017,38 @@ mod tests {
         INSERT INTO messages(session_id, uuid, role, content)
             VALUES ('s1', 'u1', 'user', '本月預算對照表 running');
     ";
+
+    #[test]
+    fn test_read_only_legacy_database_is_searched_without_migrating() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = NamedTempFile::new().unwrap();
+        {
+            let old = Connection::open(tmp.path()).unwrap();
+            old.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+            old.execute_batch(LEGACY_SCHEMA).unwrap();
+        }
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o444)).unwrap();
+        if std::fs::OpenOptions::new()
+            .write(true)
+            .open(tmp.path())
+            .is_ok()
+        {
+            return; // permissions are not enforced (e.g. running as root)
+        }
+
+        let conn = open_db(tmp.path()).unwrap();
+        assert!(conn.is_readonly(DatabaseName::Main).unwrap());
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 0, "not migrated");
+        // Queried the way earlier releases did: words and whole CJK runs match.
+        assert_eq!(search_all(&conn, "run").len(), 1);
+        assert_eq!(search_all(&conn, "本月預算對照表").len(), 1);
+        assert!(search_all(&conn, "預算").is_empty());
+        assert_eq!(stats(&conn).unwrap(), (1, 1));
+    }
 
     #[test]
     fn test_migrates_legacy_porter_index() {

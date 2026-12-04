@@ -115,6 +115,12 @@ pub fn match_query(query: &str) -> String {
     out
 }
 
+/// Build an FTS5 MATCH expression for an index written by a release before
+/// per-character tokenization, the way those releases did.
+pub fn legacy_match_query(query: &str) -> String {
+    escape_fts_query(query)
+}
+
 /// Escape a query string for safe use in FTS5 MATCH.
 /// Wraps each token in double quotes to prevent FTS5 operator interpretation.
 fn escape_fts_query(query: &str) -> String {
