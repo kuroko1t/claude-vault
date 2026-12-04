@@ -3,6 +3,7 @@ use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::Duration;
 
 /// Convert project directory names like "-home-murou-ghq-github-com-user-repo" to "user/repo"
 pub fn format_project_name(raw: &str) -> String {
@@ -35,9 +36,9 @@ pub fn open_db(path: &Path) -> Result<Connection> {
 
     conn.execute_batch(
         "PRAGMA journal_mode=WAL;
-         PRAGMA busy_timeout=5000;
          PRAGMA foreign_keys=ON;",
     )?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
 
     init_schema(&conn)?;
 
@@ -45,6 +46,18 @@ pub fn open_db(path: &Path) -> Result<Connection> {
 }
 
 fn init_schema(conn: &Connection) -> Result<()> {
+    if fts_up_to_date(conn)? {
+        return create_schema(conn);
+    }
+    // Another process may be creating the schema or rebuilding the index and
+    // hold the write lock for longer than BUSY_TIMEOUT; wait for it.
+    conn.busy_timeout(MIGRATION_BUSY_TIMEOUT)?;
+    let result = create_schema(conn);
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    result
+}
+
+fn create_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "
         CREATE TABLE IF NOT EXISTS sessions (
@@ -86,6 +99,14 @@ fn init_schema(conn: &Connection) -> Result<()> {
     migrate_fts(conn)?;
     Ok(())
 }
+
+/// How long a statement waits for a lock held by another connection.
+const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
+
+/// How long to wait for locks while opening a database whose FTS index is out
+/// of date. Rebuilding the index of a large database takes well over
+/// `BUSY_TIMEOUT`.
+const MIGRATION_BUSY_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Bump when the tokenization rule or FTS schema changes; stored in
 /// `PRAGMA user_version`. Databases from older versions (0) are reindexed.
@@ -691,7 +712,6 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Barrier};
     use std::thread;
-    use std::time::Duration;
     use tempfile::NamedTempFile;
 
     fn setup_db() -> (Connection, NamedTempFile) {
@@ -944,6 +964,28 @@ mod tests {
 
         let conn = open_db(tmp.path()).unwrap();
         assert_eq!(search_all(&conn, "預算").len(), 1);
+    }
+
+    #[test]
+    fn test_open_waits_for_a_long_rebuild_by_another_connection() {
+        let tmp = NamedTempFile::new().unwrap();
+        let old = Connection::open(tmp.path()).unwrap();
+        old.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+        old.execute_batch(LEGACY_SCHEMA).unwrap();
+        // Stand-in for a rebuild that holds the write lock past BUSY_TIMEOUT.
+        old.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let holder = thread::spawn(move || {
+            thread::sleep(BUSY_TIMEOUT + Duration::from_millis(500));
+            old.execute_batch("COMMIT").unwrap();
+        });
+
+        let conn = open_db(tmp.path()).unwrap();
+        holder.join().unwrap();
+        assert_eq!(search_all(&conn, "預算").len(), 1);
+        let timeout: i64 = conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(timeout, BUSY_TIMEOUT.as_millis() as i64);
     }
 
     #[test]
