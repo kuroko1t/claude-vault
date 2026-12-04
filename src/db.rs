@@ -348,6 +348,17 @@ fn normalize_project_filter(filter: &str) -> String {
     format!("%{normalized}%")
 }
 
+/// Optional restrictions for [`search_with`].
+#[derive(Default, Clone, Copy)]
+pub struct SearchFilter<'a> {
+    pub project: Option<&'a str>,
+    pub role: Option<&'a str>,
+    pub since: Option<&'a str>,
+    pub until: Option<&'a str>,
+}
+
+/// [`search_with`] keeping every hit.
+#[cfg(test)]
 pub fn search(
     conn: &Connection,
     query: &str,
@@ -357,62 +368,75 @@ pub fn search(
     since: Option<&str>,
     until: Option<&str>,
 ) -> Result<Vec<SearchResult>> {
+    let filter = SearchFilter {
+        project: project_filter,
+        role: role_filter,
+        since,
+        until,
+    };
+    search_with(conn, query, limit, &filter, |_| true)
+}
+
+/// Search in rank order, passing each hit to `keep`, which may rewrite it.
+/// Hits for which `keep` returns false are dropped and do not count toward
+/// `limit`, so up to `limit` kept results are returned.
+pub fn search_with(
+    conn: &Connection,
+    query: &str,
+    limit: usize,
+    filter: &SearchFilter,
+    mut keep: impl FnMut(&mut SearchResult) -> bool,
+) -> Result<Vec<SearchResult>> {
     let escaped = fts::match_query(query);
-    if escaped.is_empty() {
+    if escaped.is_empty() || limit == 0 {
         return Ok(vec![]);
     }
 
+    // Only ids are sorted; rows are read one at a time until enough are kept,
+    // so dropped hits cost little and no LIMIT has to be guessed in advance.
     let mut sql = String::from(
-        "SELECT m.session_id, s.project, m.role, m.content, m.timestamp
+        "SELECT m.id
          FROM messages_fts f
          JOIN messages m ON m.id = f.rowid
          JOIN sessions s ON s.session_id = m.session_id
          WHERE messages_fts MATCH ?1",
     );
-    let mut param_idx = 2;
+    let mut params_vec: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(escaped)];
 
-    if project_filter.is_some() {
-        sql.push_str(&format!(" AND s.project LIKE ?{param_idx}"));
-        param_idx += 1;
-    }
-    if role_filter.is_some() {
-        sql.push_str(&format!(" AND m.role = ?{param_idx}"));
-        param_idx += 1;
-    }
-    if since.is_some() {
-        sql.push_str(&format!(" AND m.timestamp >= ?{param_idx}"));
-        param_idx += 1;
-    }
-    if until.is_some() {
-        sql.push_str(&format!(" AND m.timestamp <= ?{param_idx}"));
-        param_idx += 1;
-    }
-    sql.push_str(&format!(" ORDER BY rank LIMIT ?{param_idx}"));
-
-    let mut stmt = conn.prepare(&sql)?;
-
-    // Build dynamic params
-    let mut params_vec: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-    params_vec.push(Box::new(escaped));
-    if let Some(proj) = project_filter {
+    if let Some(proj) = filter.project {
         params_vec.push(Box::new(normalize_project_filter(proj)));
+        sql.push_str(&format!(" AND s.project LIKE ?{}", params_vec.len()));
     }
-    if let Some(role) = role_filter {
+    if let Some(role) = filter.role {
         params_vec.push(Box::new(role.to_string()));
+        sql.push_str(&format!(" AND m.role = ?{}", params_vec.len()));
     }
-    if let Some(s) = since {
+    if let Some(s) = filter.since {
         params_vec.push(Box::new(s.to_string()));
+        sql.push_str(&format!(" AND m.timestamp >= ?{}", params_vec.len()));
     }
-    if let Some(u) = until {
+    if let Some(u) = filter.until {
         params_vec.push(Box::new(u.to_string()));
+        sql.push_str(&format!(" AND m.timestamp <= ?{}", params_vec.len()));
     }
-    params_vec.push(Box::new(limit as i64));
+    sql.push_str(" ORDER BY rank");
+
+    let mut ids = conn.prepare(&sql)?;
+    let mut row_by_id = conn.prepare(
+        "SELECT m.session_id, s.project, m.role, m.content, m.timestamp
+         FROM messages m
+         JOIN sessions s ON s.session_id = m.session_id
+         WHERE m.id = ?1",
+    )?;
 
     let param_refs: Vec<&dyn rusqlite::types::ToSql> =
         params_vec.iter().map(|p| p.as_ref()).collect();
+    let mut rows = ids.query(param_refs.as_slice())?;
 
-    let results = stmt
-        .query_map(param_refs.as_slice(), |row| {
+    let mut results = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let mut result = row_by_id.query_row([id], |row| {
             Ok(SearchResult {
                 session_id: row.get(0)?,
                 project: row.get(1)?,
@@ -420,8 +444,14 @@ pub fn search(
                 content: row.get(3)?,
                 timestamp: row.get(4)?,
             })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+        })?;
+        if keep(&mut result) {
+            results.push(result);
+            if results.len() >= limit {
+                break;
+            }
+        }
+    }
 
     Ok(results)
 }
@@ -1189,6 +1219,49 @@ mod tests {
         // Filter with just "repo"
         let results = search(&conn, "test", 10, Some("repo"), None, None, None).unwrap();
         assert_eq!(results.len(), 1);
+    }
+
+    #[test]
+    fn test_search_with_fills_limit_after_dropping_hits() {
+        // Short rows rank first; they are the ones the filter drops.
+        let mut messages = vec!["[tool_use: Bash] sqlite"; 5];
+        messages.extend([
+            "notes about sqlite and other things",
+            "more sqlite notes here",
+        ]);
+        let (conn, _tmp) = db_with(&messages);
+        let keep = |r: &mut SearchResult| !r.content.starts_with("[tool_use: ");
+        let filter = SearchFilter::default();
+
+        let all = search(&conn, "sqlite", 5, None, None, None, None).unwrap();
+        assert!(all.iter().all(|r| r.content.starts_with("[tool_use: ")));
+
+        let results = search_with(&conn, "sqlite", 2, &filter, keep).unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|r| r.content.contains("notes")));
+        assert_eq!(
+            search_with(&conn, "sqlite", 1, &filter, keep)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            search_with(&conn, "sqlite", 10, &filter, keep)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(search_with(&conn, "sqlite", 0, &filter, keep)
+            .unwrap()
+            .is_empty());
+
+        // `keep` may rewrite the hit it returns.
+        let results = search_with(&conn, "notes", 10, &filter, |r| {
+            r.content = r.content.to_uppercase();
+            true
+        })
+        .unwrap();
+        assert!(results.iter().all(|r| r.content.contains("NOTES")));
     }
 
     #[test]

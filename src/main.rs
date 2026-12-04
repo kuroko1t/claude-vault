@@ -186,35 +186,32 @@ fn run() -> Result<()> {
             json,
             include_tools,
         } => {
-            let results = db::search(
-                &conn,
-                &query,
-                limit,
-                project.as_deref(),
-                role.as_deref(),
-                since.as_deref(),
-                until.as_deref(),
-            )?;
-            let strip = !include_tools;
+            let filter = db::SearchFilter {
+                project: project.as_deref(),
+                role: role.as_deref(),
+                since: since.as_deref(),
+                until: until.as_deref(),
+            };
+            // Unless tools are included, tool_use lines are removed and hits
+            // left with nothing else are skipped without using up the limit.
+            let results = db::search_with(&conn, &query, limit, &filter, |r| {
+                if include_tools {
+                    return true;
+                }
+                r.content = strip_tool_lines(&r.content);
+                !r.content.trim().is_empty()
+            })?;
             if json {
                 let json_results: Vec<serde_json::Value> = results
                     .iter()
-                    .filter_map(|r| {
-                        let content = if strip {
-                            strip_tool_lines(&r.content)
-                        } else {
-                            r.content.clone()
-                        };
-                        if strip && content.trim().is_empty() {
-                            return None;
-                        }
-                        Some(serde_json::json!({
+                    .map(|r| {
+                        serde_json::json!({
                             "session_id": r.session_id,
                             "project": format_project_name(&r.project),
                             "role": r.role,
-                            "content": content,
+                            "content": r.content,
                             "timestamp": r.timestamp,
-                        }))
+                        })
                     })
                     .collect();
                 println!("{}", serde_json::to_string_pretty(&json_results)?);
@@ -224,17 +221,8 @@ fn run() -> Result<()> {
                 println!("No results found.");
                 return Ok(());
             }
-            let mut printed = 0;
-            for r in results.iter() {
-                let content = if strip {
-                    strip_tool_lines(&r.content)
-                } else {
-                    r.content.clone()
-                };
-                if strip && content.trim().is_empty() {
-                    continue;
-                }
-                if printed > 0 {
+            for (i, r) in results.iter().enumerate() {
+                if i > 0 {
                     println!("---");
                 }
                 let project = format_project_name(&r.project);
@@ -245,17 +233,13 @@ fn run() -> Result<()> {
                     r.session_id,
                     r.timestamp.as_deref().unwrap_or("unknown")
                 );
-                let content: String = if content.chars().count() > 300 {
-                    let truncated: String = content.chars().take(300).collect();
+                let content: String = if r.content.chars().count() > 300 {
+                    let truncated: String = r.content.chars().take(300).collect();
                     format!("{truncated}...")
                 } else {
-                    content
+                    r.content.clone()
                 };
                 println!("{}", content);
-                printed += 1;
-            }
-            if printed == 0 {
-                println!("No results found.");
             }
         }
         Commands::Export {
