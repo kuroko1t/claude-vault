@@ -1,6 +1,9 @@
 use crate::fts;
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::types::ValueRef;
+use rusqlite::{
+    params, Connection, DatabaseName, OptionalExtension, Row, Transaction, TransactionBehavior,
+};
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
@@ -48,6 +51,29 @@ pub fn open_db(path: &Path) -> Result<Connection> {
 fn init_schema(conn: &Connection) -> Result<()> {
     if fts_up_to_date(conn)? {
         return create_schema(conn);
+    }
+    // The file or its directory cannot be written. Leave the schema as it is
+    // so that reading still works; `search` then queries the old index.
+    if conn.is_readonly(DatabaseName::Main)? {
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version < FIRST_CJK_INDEX_VERSION {
+            eprintln!(
+                "Warning: the database is read-only, so its search index cannot be updated; \
+                 searching the old index (CJK text matches only as it did before 0.1.6)."
+            );
+        } else {
+            eprintln!(
+                "Warning: the database is read-only, so its search index cannot be updated; \
+                 searching the existing index (some full-width text may not match)."
+            );
+        }
+        return Ok(());
+    }
+    // Either this process rebuilds the index or it waits for another one that
+    // is already doing so; both can take a while on a large database. A new,
+    // empty database is set up instantly, so it stays quiet.
+    if has_messages(conn)? {
+        eprintln!("Updating search index (one-time, may take a while)...");
     }
     // Another process may be creating the schema or rebuilding the index and
     // hold the write lock for longer than BUSY_TIMEOUT; wait for it.
@@ -109,8 +135,15 @@ const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 const MIGRATION_BUSY_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Bump when the tokenization rule or FTS schema changes; stored in
-/// `PRAGMA user_version`. Databases from older versions (0) are reindexed.
-const FTS_INDEX_VERSION: i64 = 1;
+/// `PRAGMA user_version`. Databases from older versions are reindexed.
+/// Version 1 was built from the main branch before 0.1.6 and splits text
+/// almost like version 2, which adds full-width folding, CJK Extension G/H
+/// and iteration marks.
+const FTS_INDEX_VERSION: i64 = 2;
+
+/// The first version whose index splits CJK text per character. Releases
+/// before 0.1.6 left `user_version` at 0 and indexed with `porter unicode61`.
+const FIRST_CJK_INDEX_VERSION: i64 = 1;
 
 /// Bring the FTS index up to `FTS_INDEX_VERSION`, rebuilding it from `messages`
 /// if needed. The index is contentless and holds `fts::index_text(content)`;
@@ -130,9 +163,6 @@ fn migrate_fts(conn: &Connection) -> Result<bool> {
     }
 
     let message_count: i64 = tx.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
-    if message_count > 0 {
-        eprintln!("Rebuilding FTS index for CJK search ({message_count} messages)...");
-    }
 
     tx.execute_batch(
         "
@@ -159,7 +189,7 @@ fn migrate_fts(conn: &Connection) -> Result<bool> {
         let mut rows = read.query([])?;
         while let Some(row) = rows.next()? {
             let id: i64 = row.get(0)?;
-            let content: String = row.get(1)?;
+            let content = content_lossy(row, 1)?;
             write.execute(params![id, fts::index_text(&content)])?;
         }
     }
@@ -167,9 +197,40 @@ fn migrate_fts(conn: &Connection) -> Result<bool> {
     tx.commit()?;
 
     if message_count > 0 {
-        eprintln!("FTS index rebuilt.");
+        eprintln!("Search index rebuilt ({message_count} messages).");
     }
     Ok(true)
+}
+
+/// Read a message body whatever its stored type. Rows written by other tools
+/// may hold invalid UTF-8 or a non-TEXT value; such a row must not make the
+/// index rebuild or a command fail, so bytes are decoded lossily, NULL becomes
+/// an empty string and numbers are formatted.
+fn content_lossy(row: &Row, idx: usize) -> rusqlite::Result<String> {
+    Ok(match row.get_ref(idx)? {
+        ValueRef::Text(b) | ValueRef::Blob(b) => String::from_utf8_lossy(b).into_owned(),
+        ValueRef::Null => String::new(),
+        ValueRef::Integer(i) => i.to_string(),
+        ValueRef::Real(f) => f.to_string(),
+    })
+}
+
+/// Whether the database already holds messages. Reads only, so it does not
+/// wait for a connection that holds the write lock.
+fn has_messages(conn: &Connection) -> Result<bool> {
+    let table_exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !table_exists {
+        return Ok(false);
+    }
+    Ok(
+        conn.query_row("SELECT EXISTS(SELECT 1 FROM messages)", [], |row| {
+            row.get(0)
+        })?,
+    )
 }
 
 /// Releases before the CJK index recreate their `messages_ai`/`messages_au`
@@ -322,11 +383,48 @@ pub struct SearchResult {
 
 /// Normalize a project filter so that "user/repo" also matches raw dir names like
 /// "-home-foo-ghq-github-com-user-repo". Replaces "/" with "-" for LIKE matching.
+/// Whether a date bound names a whole day: a valid date written exactly as
+/// `YYYY-MM-DD`.
+pub fn is_whole_day(value: &str) -> bool {
+    let b = value.as_bytes();
+    b.len() == 10
+        && b.iter().enumerate().all(|(i, c)| {
+            if i == 4 || i == 7 {
+                *c == b'-'
+            } else {
+                c.is_ascii_digit()
+            }
+        })
+        && chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").is_ok()
+}
+
+/// SQL condition for an upper date bound on `column`, bound to `?idx`.
+/// A whole day (`YYYY-MM-DD`) includes everything on that day (UTC); a
+/// date-time is compared as a string, inclusively.
+fn until_condition(column: &str, idx: usize, value: &str) -> String {
+    if is_whole_day(value) {
+        format!("{column} < date(?{idx}, '+1 day')")
+    } else {
+        format!("{column} <= ?{idx}")
+    }
+}
+
 fn normalize_project_filter(filter: &str) -> String {
     let normalized = filter.replace('/', "-");
     format!("%{normalized}%")
 }
 
+/// Optional restrictions for [`search_with`].
+#[derive(Default, Clone, Copy)]
+pub struct SearchFilter<'a> {
+    pub project: Option<&'a str>,
+    pub role: Option<&'a str>,
+    pub since: Option<&'a str>,
+    pub until: Option<&'a str>,
+}
+
+/// [`search_with`] keeping every hit.
+#[cfg(test)]
 pub fn search(
     conn: &Connection,
     query: &str,
@@ -336,71 +434,99 @@ pub fn search(
     since: Option<&str>,
     until: Option<&str>,
 ) -> Result<Vec<SearchResult>> {
-    let escaped = fts::match_query(query);
-    if escaped.is_empty() {
+    let filter = SearchFilter {
+        project: project_filter,
+        role: role_filter,
+        since,
+        until,
+    };
+    search_with(conn, query, limit, &filter, |_| true)
+}
+
+/// Search in rank order, passing each hit to `keep`, which may rewrite it.
+/// Hits for which `keep` returns false are dropped and do not count toward
+/// `limit`, so up to `limit` kept results are returned.
+pub fn search_with(
+    conn: &Connection,
+    query: &str,
+    limit: usize,
+    filter: &SearchFilter,
+    mut keep: impl FnMut(&mut SearchResult) -> bool,
+) -> Result<Vec<SearchResult>> {
+    // A read-only database may still have the index of an older release.
+    // A version 1 index splits text like the current one except for a few
+    // characters, so it is queried the current way.
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let escaped = if version < FIRST_CJK_INDEX_VERSION {
+        fts::legacy_match_query(query)
+    } else {
+        fts::match_query(query)
+    };
+    if escaped.is_empty() || limit == 0 {
         return Ok(vec![]);
     }
 
+    // Only ids are sorted; rows are read one at a time until enough are kept,
+    // so dropped hits cost little and no LIMIT has to be guessed in advance.
     let mut sql = String::from(
-        "SELECT m.session_id, s.project, m.role, m.content, m.timestamp
+        "SELECT m.id
          FROM messages_fts f
          JOIN messages m ON m.id = f.rowid
          JOIN sessions s ON s.session_id = m.session_id
          WHERE messages_fts MATCH ?1",
     );
-    let mut param_idx = 2;
+    let mut params_vec: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(escaped)];
 
-    if project_filter.is_some() {
-        sql.push_str(&format!(" AND s.project LIKE ?{param_idx}"));
-        param_idx += 1;
-    }
-    if role_filter.is_some() {
-        sql.push_str(&format!(" AND m.role = ?{param_idx}"));
-        param_idx += 1;
-    }
-    if since.is_some() {
-        sql.push_str(&format!(" AND m.timestamp >= ?{param_idx}"));
-        param_idx += 1;
-    }
-    if until.is_some() {
-        sql.push_str(&format!(" AND m.timestamp <= ?{param_idx}"));
-        param_idx += 1;
-    }
-    sql.push_str(&format!(" ORDER BY rank LIMIT ?{param_idx}"));
-
-    let mut stmt = conn.prepare(&sql)?;
-
-    // Build dynamic params
-    let mut params_vec: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-    params_vec.push(Box::new(escaped));
-    if let Some(proj) = project_filter {
+    if let Some(proj) = filter.project {
         params_vec.push(Box::new(normalize_project_filter(proj)));
+        sql.push_str(&format!(" AND s.project LIKE ?{}", params_vec.len()));
     }
-    if let Some(role) = role_filter {
+    if let Some(role) = filter.role {
         params_vec.push(Box::new(role.to_string()));
+        sql.push_str(&format!(" AND m.role = ?{}", params_vec.len()));
     }
-    if let Some(s) = since {
+    if let Some(s) = filter.since {
         params_vec.push(Box::new(s.to_string()));
+        sql.push_str(&format!(" AND m.timestamp >= ?{}", params_vec.len()));
     }
-    if let Some(u) = until {
+    if let Some(u) = filter.until {
         params_vec.push(Box::new(u.to_string()));
+        sql.push_str(" AND ");
+        sql.push_str(&until_condition("m.timestamp", params_vec.len(), u));
     }
-    params_vec.push(Box::new(limit as i64));
+    sql.push_str(" ORDER BY rank");
+
+    let mut ids = conn.prepare(&sql)?;
+    let mut row_by_id = conn.prepare(
+        "SELECT m.session_id, s.project, m.role, m.content, m.timestamp
+         FROM messages m
+         JOIN sessions s ON s.session_id = m.session_id
+         WHERE m.id = ?1",
+    )?;
 
     let param_refs: Vec<&dyn rusqlite::types::ToSql> =
         params_vec.iter().map(|p| p.as_ref()).collect();
+    let mut rows = ids.query(param_refs.as_slice())?;
 
-    let results = stmt
-        .query_map(param_refs.as_slice(), |row| {
+    let mut results = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let mut result = row_by_id.query_row([id], |row| {
             Ok(SearchResult {
                 session_id: row.get(0)?,
                 project: row.get(1)?,
                 role: row.get(2)?,
-                content: row.get(3)?,
+                content: content_lossy(row, 3)?,
                 timestamp: row.get(4)?,
             })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+        })?;
+        if keep(&mut result) {
+            results.push(result);
+            if results.len() >= limit {
+                break;
+            }
+        }
+    }
 
     Ok(results)
 }
@@ -450,7 +576,7 @@ pub fn get_session_messages(conn: &Connection, session_id: &str) -> Result<Vec<S
                 session_id: row.get(0)?,
                 project: row.get(1)?,
                 role: row.get(2)?,
-                content: row.get(3)?,
+                content: content_lossy(row, 3)?,
                 timestamp: row.get(4)?,
             })
         })?
@@ -504,9 +630,11 @@ pub fn list_sessions(
         ));
         param_idx += 1;
     }
-    if until.is_some() {
-        conditions.push(format!(
-            "COALESCE(s.started_at, s.imported_at) <= ?{param_idx}"
+    if let Some(u) = until {
+        conditions.push(until_condition(
+            "COALESCE(s.started_at, s.imported_at)",
+            param_idx,
+            u,
         ));
         param_idx += 1;
     }
@@ -561,7 +689,7 @@ pub fn list_sessions(
 
     for session in &mut sessions {
         let candidates: Vec<String> = user_stmt
-            .query_map(params![&session.session_id], |row| row.get(0))?
+            .query_map(params![&session.session_id], |row| content_lossy(row, 0))?
             .collect::<Result<Vec<_>, _>>()?;
 
         session.first_user_message = candidates.into_iter().find(|c| is_meaningful_preview(c));
@@ -569,7 +697,7 @@ pub fn list_sessions(
         // If no meaningful user message found, try assistant messages
         if session.first_user_message.is_none() {
             let asst_candidates: Vec<String> = asst_stmt
-                .query_map(params![&session.session_id], |row| row.get(0))?
+                .query_map(params![&session.session_id], |row| content_lossy(row, 0))?
                 .collect::<Result<Vec<_>, _>>()?;
             session.first_user_message = asst_candidates
                 .into_iter()
@@ -680,7 +808,7 @@ pub fn verify(conn: &Connection) -> Result<()> {
     let rows = stmt.query_map([], |row| {
         Ok((
             row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
+            content_lossy(row, 1)?,
             row.get::<_, Option<String>>(2)?,
         ))
     })?;
@@ -723,6 +851,19 @@ mod tests {
     #[test]
     fn test_open_and_init() {
         let (_conn, _tmp) = setup_db();
+    }
+
+    #[test]
+    fn test_has_messages() {
+        let tmp = NamedTempFile::new().unwrap();
+        let raw = Connection::open(tmp.path()).unwrap();
+        assert!(!has_messages(&raw).unwrap());
+        drop(raw);
+
+        let (conn, _tmp) = db_with(&[]);
+        assert!(!has_messages(&conn).unwrap());
+        let (conn, _tmp) = db_with(&["hello"]);
+        assert!(has_messages(&conn).unwrap());
     }
 
     #[test]
@@ -859,10 +1000,49 @@ mod tests {
     }
 
     #[test]
+    fn test_fullwidth_and_halfwidth_alphanumerics_match() {
+        let (conn, _tmp) = db_with(&[
+            "ＡＰＩキーを設定した",
+            "the API is ready",
+            "ｍｄファイルを１０個",
+            "R6EXCEL report",
+        ]);
+        for (q, n) in [
+            ("API", 2),
+            ("ＡＰＩ", 2),
+            ("api", 2),
+            ("ＡＰＩキー", 1),
+            ("APIキー", 1),
+            ("キーを設定", 1),
+            ("md", 1),
+            ("10", 1),
+            ("１０個", 1),
+            ("Ｒ６ＥＸＣＥＬ", 1),
+            ("\"the ＡＰＩ\"", 1),
+        ] {
+            assert_eq!(search_all(&conn, q).len(), n, "query {q}");
+        }
+        // Results show the stored text, not the folded index text.
+        assert_eq!(
+            search_all(&conn, "APIキー")[0].content,
+            "ＡＰＩキーを設定した"
+        );
+    }
+
+    #[test]
     fn test_mixed_token_and_explicit_syntax() {
         let (conn, _tmp) = db_with(&["SRM預算對照", "只有月結", "unrelated"]);
         assert_eq!(search_all(&conn, "SRM預算").len(), 1);
         assert_eq!(search_all(&conn, "預算 OR 月結").len(), 2);
+    }
+
+    #[test]
+    fn test_quoted_string_next_to_cjk_is_a_separate_term() {
+        let (conn, _tmp) = db_with(&["docker の設定を変更", "設定 only", "docker only"]);
+        for q in ["\"docker\"設定", "設定\"docker\"", "\"docker\" 設定"] {
+            assert_eq!(search_all(&conn, q).len(), 1, "query: {q}");
+        }
+        assert_eq!(search_all(&conn, "\"設定\"変更").len(), 1);
     }
 
     #[test]
@@ -899,6 +1079,38 @@ mod tests {
     ";
 
     #[test]
+    fn test_read_only_legacy_database_is_searched_without_migrating() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = NamedTempFile::new().unwrap();
+        {
+            let old = Connection::open(tmp.path()).unwrap();
+            old.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+            old.execute_batch(LEGACY_SCHEMA).unwrap();
+        }
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o444)).unwrap();
+        if std::fs::OpenOptions::new()
+            .write(true)
+            .open(tmp.path())
+            .is_ok()
+        {
+            return; // permissions are not enforced (e.g. running as root)
+        }
+
+        let conn = open_db(tmp.path()).unwrap();
+        assert!(conn.is_readonly(DatabaseName::Main).unwrap());
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 0, "not migrated");
+        // Queried the way earlier releases did: words and whole CJK runs match.
+        assert_eq!(search_all(&conn, "run").len(), 1);
+        assert_eq!(search_all(&conn, "本月預算對照表").len(), 1);
+        assert!(search_all(&conn, "預算").is_empty());
+        assert_eq!(stats(&conn).unwrap(), (1, 1));
+    }
+
+    #[test]
     fn test_migrates_legacy_porter_index() {
         let tmp = NamedTempFile::new().unwrap();
         {
@@ -926,6 +1138,38 @@ mod tests {
         assert!(search_all(&conn, "預算").is_empty());
         insert_message(&conn, "s1", Some("u2"), "user", "新預算", None).unwrap();
         assert_eq!(search_all(&conn, "預算").len(), 1);
+    }
+
+    #[test]
+    fn test_migrates_rows_with_invalid_utf8_or_non_text_content() {
+        let tmp = NamedTempFile::new().unwrap();
+        {
+            let old = Connection::open(tmp.path()).unwrap();
+            old.execute_batch(LEGACY_SCHEMA).unwrap();
+            old.execute_batch(
+                "INSERT INTO messages(session_id, uuid, role, content)
+                     VALUES ('s1', 'u2', 'user', CAST(x'626164ff20776f7264' AS TEXT));
+                 INSERT INTO messages(session_id, uuid, role, content)
+                     VALUES ('s1', 'u3', 'user', x'626c6f62ff20627974657320');
+                 INSERT INTO messages(session_id, uuid, role, content)
+                     VALUES ('s1', 'u4', 'assistant', 42);",
+            )
+            .unwrap();
+        }
+
+        let conn = open_db(tmp.path()).unwrap();
+        assert_eq!(search_all(&conn, "預算").len(), 1);
+        assert_eq!(search_all(&conn, "run").len(), 1);
+        let hits = search_all(&conn, "word");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].content, "bad\u{FFFD} word");
+        assert_eq!(search_all(&conn, "bytes")[0].content, "blob\u{FFFD} bytes ");
+        assert_eq!(search_all(&conn, "42")[0].content, "42");
+
+        let messages = get_session_messages(&conn, "s1").unwrap();
+        assert_eq!(messages.len(), 4);
+        let sessions = list_sessions(&conn, 10, None, None, None).unwrap();
+        assert_eq!(sessions.len(), 1);
     }
 
     #[test]
@@ -986,6 +1230,59 @@ mod tests {
             .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
             .unwrap();
         assert_eq!(timeout, BUSY_TIMEOUT.as_millis() as i64);
+    }
+
+    /// A database whose index was built with the version 1 rule, which did not
+    /// fold full-width letters: stands in for one made by the main branch
+    /// before 0.1.6.
+    fn version_1_db() -> NamedTempFile {
+        let tmp = NamedTempFile::new().unwrap();
+        let conn = open_db(tmp.path()).unwrap();
+        upsert_session(&conn, "s1", "proj", None).unwrap();
+        insert_message(&conn, "s1", Some("u1"), "user", "ＡＰＩ 本月預算", None).unwrap();
+        conn.execute_batch(
+            "DELETE FROM messages_fts;
+             INSERT INTO messages_fts(rowid, content)
+                SELECT id, 'ＡＰＩ 本 月 預 算' FROM messages;
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        assert!(search_all(&conn, "API").is_empty());
+        tmp
+    }
+
+    #[test]
+    fn test_reindexes_version_1_db() {
+        let tmp = version_1_db();
+        let conn = open_db(tmp.path()).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, FTS_INDEX_VERSION);
+        assert_eq!(search_all(&conn, "API").len(), 1);
+        assert_eq!(search_all(&conn, "ＡＰＩ").len(), 1);
+        assert_eq!(search_all(&conn, "預算").len(), 1);
+    }
+
+    #[test]
+    fn test_read_only_version_1_db_is_queried_the_current_way() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = version_1_db();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o444)).unwrap();
+        if std::fs::OpenOptions::new()
+            .write(true)
+            .open(tmp.path())
+            .is_ok()
+        {
+            return; // permissions are not enforced (e.g. running as root)
+        }
+
+        let conn = open_db(tmp.path()).unwrap();
+        assert!(conn.is_readonly(DatabaseName::Main).unwrap());
+        // Per-character CJK matching still works; the legacy query would
+        // need the whole run.
+        assert_eq!(search_all(&conn, "預算").len(), 1);
     }
 
     #[test]
@@ -1100,6 +1397,37 @@ mod tests {
     }
 
     #[test]
+    fn test_search_until_whole_day_includes_that_day() {
+        let (conn, _tmp) = setup_db();
+        upsert_session(&conn, "s1", "proj", None).unwrap();
+        for (uuid, ts) in [
+            ("u1", "2024-06-29T23:59:59.999Z"),
+            ("u2", "2024-06-30T00:00:00.000Z"),
+            ("u3", "2024-06-30T23:59:59.999Z"),
+            ("u4", "2024-07-01T00:00:00.000Z"),
+        ] {
+            insert_message(&conn, "s1", Some(uuid), "user", "message", Some(ts)).unwrap();
+        }
+        let day = Some("2024-06-30");
+        assert_eq!(
+            search(&conn, "message", 10, None, None, day, day)
+                .unwrap()
+                .len(),
+            2
+        );
+        let until = search(&conn, "message", 10, None, None, None, day).unwrap();
+        assert_eq!(until.len(), 3);
+        // A date-time bound is inclusive and compared as before.
+        let until = Some("2024-06-30T00:00:00.000Z");
+        assert_eq!(
+            search(&conn, "message", 10, None, None, None, until)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
     fn test_search_empty_query() {
         let (conn, _tmp) = setup_db();
         upsert_session(&conn, "s1", "proj", None).unwrap();
@@ -1125,6 +1453,49 @@ mod tests {
         // Filter with just "repo"
         let results = search(&conn, "test", 10, Some("repo"), None, None, None).unwrap();
         assert_eq!(results.len(), 1);
+    }
+
+    #[test]
+    fn test_search_with_fills_limit_after_dropping_hits() {
+        // Short rows rank first; they are the ones the filter drops.
+        let mut messages = vec!["[tool_use: Bash] sqlite"; 5];
+        messages.extend([
+            "notes about sqlite and other things",
+            "more sqlite notes here",
+        ]);
+        let (conn, _tmp) = db_with(&messages);
+        let keep = |r: &mut SearchResult| !r.content.starts_with("[tool_use: ");
+        let filter = SearchFilter::default();
+
+        let all = search(&conn, "sqlite", 5, None, None, None, None).unwrap();
+        assert!(all.iter().all(|r| r.content.starts_with("[tool_use: ")));
+
+        let results = search_with(&conn, "sqlite", 2, &filter, keep).unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|r| r.content.contains("notes")));
+        assert_eq!(
+            search_with(&conn, "sqlite", 1, &filter, keep)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            search_with(&conn, "sqlite", 10, &filter, keep)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(search_with(&conn, "sqlite", 0, &filter, keep)
+            .unwrap()
+            .is_empty());
+
+        // `keep` may rewrite the hit it returns.
+        let results = search_with(&conn, "notes", 10, &filter, |r| {
+            r.content = r.content.to_uppercase();
+            true
+        })
+        .unwrap();
+        assert!(results.iter().all(|r| r.content.contains("NOTES")));
     }
 
     #[test]
@@ -1155,6 +1526,14 @@ mod tests {
         assert_eq!(sessions[0].session_id, "s2");
 
         let sessions = list_sessions(&conn, 100, None, None, Some("2024-03-01")).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].session_id, "s1");
+
+        let day = Some("2024-06-15");
+        let sessions = list_sessions(&conn, 100, None, day, day).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].session_id, "s2");
+        let sessions = list_sessions(&conn, 100, None, None, Some("2024-01-15")).unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].session_id, "s1");
     }

@@ -37,12 +37,12 @@ Export: claude-vault export <ID>
 
 ```
 $ claude-vault search "Docker"
-[user] user/my-project | 84d8d116 | 2026-02-04T01:15:53Z
+[user] user/my-project | 84d8d116-3f2a-4c1e-9b7d-5e6f1a2b3c4d | 2026-02-04T01:15:53.069Z
 docker info | grep -A5 "Build"
   buildx: Docker Buildx (Docker Inc.)
     Version:  v0.28.0
 ---
-[assistant] user/trading-bot | c86a3eec | 2026-02-09T23:40:43Z
+[assistant] user/trading-bot | c86a3eec-91b0-4d55-8a3e-2f7c6d1e0b9a | 2026-02-09T23:40:43.512Z
 The session is running inside Docker, so docker commands are not available.
 Run the following on the host:
   docker compose -f docker-compose.safe.yml build --no-cache
@@ -60,7 +60,7 @@ Messages: 94562
 ## Features
 
 - **FTS5 full-text search** with Porter stemming (e.g. "running" matches "run")
-- **CJK substring search** — Chinese, Japanese, and Korean text matches on any substring (e.g. "預算")
+- **CJK substring search** — Chinese, Japanese, and Korean text matches on any substring (e.g. "預算"); fullwidth letters and digits match their halfwidth forms (e.g. "ＡＰＩ" finds "API")
 - **Automatic archiving** via Claude Code hooks (PreCompact + SessionEnd)
 - **Noise filtering** — strips tool results, system tags, and meta messages
 - **UUID deduplication** — safe to re-import; duplicates are skipped
@@ -83,6 +83,8 @@ curl -fsSL https://github.com/kuroko1t/claude-vault/releases/latest/download/cla
 sudo mv claude-vault /usr/local/bin/
 ```
 
+The Linux binaries need glibc 2.34 or later (Ubuntu 22.04, Debian 12, or newer). On older systems, build [from source](#from-source) instead.
+
 ### From crates.io
 
 ```bash
@@ -94,6 +96,12 @@ cargo install claude-vault
 ```bash
 cargo install --path .
 ```
+
+### Upgrading to 0.1.6
+
+0.1.6 changes how the search index is built, so the first command after upgrading rebuilds it once. This prints a notice and can take a while on a large database (about 15 seconds for 500,000 messages); other commands started meanwhile wait for it. Because CJK text is now indexed one character per token, result ranking can change, and `NEAR` and `NOT` apply to those per-character tokens.
+
+If you go back to an older version, CJK searches no longer match substrings, and the next run of 0.1.6 or later rebuilds the index again. A read-only database is not rebuilt; it is searched with its old index and a warning.
 
 ## Quick Start
 
@@ -158,9 +166,14 @@ claude-vault import-file /path/to/session.jsonl --project my-project
 claude-vault search "Docker"
 claude-vault search "deploy" --project my-app
 claude-vault search "deploy" --since 2024-01-01 --until 2024-06-30
+claude-vault search "deploy" --role user           # only user (or assistant) messages
+claude-vault search "deploy" -l 50                 # up to 50 results (default 10)
+claude-vault search "cargo" --include-tools        # also match tool_use lines, hidden by default
 claude-vault search '"error handling" AND rust'   # FTS5 syntax
 claude-vault search "auth bug" --json              # machine-readable output
 ```
+
+`--since` and `--until` take a date (`YYYY-MM-DD`) or a date-time such as `2024-06-30T12:00:00Z`, both in UTC. A date given to `--until` includes that whole day, so `--since 2024-06-30 --until 2024-06-30` finds everything on June 30. Other forms are rejected.
 
 ### export
 
@@ -177,8 +190,11 @@ claude-vault export --last --format markdown > session.md
 ```bash
 claude-vault list
 claude-vault list --project my-app --since 2024-01-01
+claude-vault list -n 0                             # all sessions (default 20)
 claude-vault list --json
 ```
+
+`--since` and `--until` filter by the session start time and work as in `search`. Times shown by `list` and `search` are in UTC.
 
 ### Other commands
 
@@ -245,7 +261,7 @@ Once configured, conversations are archived automatically with no manual steps.
 
 1. **Parse** — Reads each JSONL record, extracts `user` and `assistant` messages
 2. **Filter** — Removes system-injected noise (see below)
-3. **Store** — Inserts into SQLite with UUID-based dedup; FTS5 index is updated via triggers
+3. **Store** — Inserts into SQLite with UUID-based dedup and adds each message to the FTS5 index, with CJK characters split into separate tokens (a trigger removes deleted messages from the index)
 
 ### Noise Filtering
 
@@ -281,16 +297,29 @@ CREATE TABLE messages (
 );
 
 CREATE UNIQUE INDEX idx_messages_uuid ON messages(uuid) WHERE uuid IS NOT NULL;
+CREATE INDEX idx_messages_session ON messages(session_id, id);
 
+-- Per-file import progress, so `import` only reads new bytes
+CREATE TABLE import_state (
+    path       TEXT PRIMARY KEY,
+    size       INTEGER NOT NULL,
+    mtime_ns   INTEGER NOT NULL,
+    offset     INTEGER NOT NULL,
+    session_id TEXT
+);
+
+-- Contentless index (rowid = messages.id); text is read from messages
 CREATE VIRTUAL TABLE messages_fts USING fts5(
-    content, content_rowid='id', content='messages',
+    content, content='', contentless_delete=1,
     tokenize='porter unicode61'
 );
 ```
 
 Default database location: `~/.local/share/claude-vault/vault.db`
 
-SQLite is configured with WAL mode and a 5-second busy timeout for safe concurrent access.
+SQLite is configured with WAL mode and a 5-second busy timeout for safe concurrent access. While the search index is being rebuilt, other processes wait up to 2 minutes for it.
+
+The search index version is stored in `PRAGMA user_version`.
 
 </details>
 

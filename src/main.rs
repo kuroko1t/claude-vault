@@ -1,3 +1,16 @@
+/// Like `std::println!`, but returns the write error from the enclosing
+/// function instead of panicking, so that a closed pipe (`| head`) ends the
+/// program quietly. Defined before the modules so that they use it too.
+macro_rules! println {
+    () => {
+        println!("")
+    };
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        writeln!(std::io::stdout(), $($arg)*)?
+    }};
+}
+
 mod db;
 mod fts;
 mod import;
@@ -49,11 +62,13 @@ enum Commands {
         /// Filter by role (user or assistant)
         #[arg(short, long)]
         role: Option<String>,
-        /// Only show results after this date (e.g. 2024-01-01)
-        #[arg(long)]
+        /// Only show results from this date on, in UTC (YYYY-MM-DD or a
+        /// date-time such as 2024-01-01T09:00:00Z)
+        #[arg(long, value_name = "DATE", value_parser = parse_date_bound)]
         since: Option<String>,
-        /// Only show results before this date (e.g. 2024-12-31)
-        #[arg(long)]
+        /// Only show results up to this date, in UTC; YYYY-MM-DD includes the
+        /// whole day (or a date-time such as 2024-12-31T18:00:00Z)
+        #[arg(long, value_name = "DATE", value_parser = parse_date_bound)]
         until: Option<String>,
         /// Output as JSON
         #[arg(long)]
@@ -82,11 +97,13 @@ enum Commands {
         /// Filter by project name (substring match)
         #[arg(short, long)]
         project: Option<String>,
-        /// Only show sessions after this date (e.g. 2024-01-01)
-        #[arg(long)]
+        /// Only show sessions started from this date on, in UTC (YYYY-MM-DD
+        /// or a date-time such as 2024-01-01T09:00:00Z)
+        #[arg(long, value_name = "DATE", value_parser = parse_date_bound)]
         since: Option<String>,
-        /// Only show sessions before this date (e.g. 2024-12-31)
-        #[arg(long)]
+        /// Only show sessions started up to this date, in UTC; YYYY-MM-DD
+        /// includes the whole day (or a date-time such as 2024-12-31T18:00:00Z)
+        #[arg(long, value_name = "DATE", value_parser = parse_date_bound)]
         until: Option<String>,
         /// Output as JSON
         #[arg(long)]
@@ -116,6 +133,28 @@ enum ExportFormat {
     Markdown,
     Json,
     Text,
+}
+
+/// Check a `--since`/`--until` value. Stored timestamps are UTC strings such
+/// as `2024-06-30T12:34:56.789Z` and are compared as strings, so a date is
+/// kept as `YYYY-MM-DD` and a date-time is written in that form.
+fn parse_date_bound(value: &str) -> Result<String, String> {
+    use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
+
+    if db::is_whole_day(value) {
+        return Ok(value.to_string());
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(value) {
+        return Ok(dt
+            .with_timezone(&Utc)
+            .to_rfc3339_opts(SecondsFormat::AutoSi, true));
+    }
+    for format in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M"] {
+        if let Ok(dt) = NaiveDateTime::parse_from_str(value, format) {
+            return Ok(dt.and_utc().to_rfc3339_opts(SecondsFormat::AutoSi, true));
+        }
+    }
+    Err("expected YYYY-MM-DD or a date-time such as 2024-06-30T12:00:00Z (UTC)".to_string())
 }
 
 fn format_project_name(raw: &str) -> String {
@@ -149,7 +188,9 @@ fn run() -> Result<()> {
     // Handle completions before opening DB (no DB needed)
     if let Commands::Completions { shell } = &cli.command {
         let mut cmd = Cli::command();
-        generate(*shell, &mut cmd, "claude-vault", &mut std::io::stdout());
+        let mut script = Vec::new();
+        generate(*shell, &mut cmd, "claude-vault", &mut script);
+        std::io::Write::write_all(&mut std::io::stdout(), &script)?;
         return Ok(());
     }
 
@@ -186,35 +227,32 @@ fn run() -> Result<()> {
             json,
             include_tools,
         } => {
-            let results = db::search(
-                &conn,
-                &query,
-                limit,
-                project.as_deref(),
-                role.as_deref(),
-                since.as_deref(),
-                until.as_deref(),
-            )?;
-            let strip = !include_tools;
+            let filter = db::SearchFilter {
+                project: project.as_deref(),
+                role: role.as_deref(),
+                since: since.as_deref(),
+                until: until.as_deref(),
+            };
+            // Unless tools are included, tool_use lines are removed and hits
+            // left with nothing else are skipped without using up the limit.
+            let results = db::search_with(&conn, &query, limit, &filter, |r| {
+                if include_tools {
+                    return true;
+                }
+                r.content = strip_tool_lines(&r.content);
+                !r.content.trim().is_empty()
+            })?;
             if json {
                 let json_results: Vec<serde_json::Value> = results
                     .iter()
-                    .filter_map(|r| {
-                        let content = if strip {
-                            strip_tool_lines(&r.content)
-                        } else {
-                            r.content.clone()
-                        };
-                        if strip && content.trim().is_empty() {
-                            return None;
-                        }
-                        Some(serde_json::json!({
+                    .map(|r| {
+                        serde_json::json!({
                             "session_id": r.session_id,
                             "project": format_project_name(&r.project),
                             "role": r.role,
-                            "content": content,
+                            "content": r.content,
                             "timestamp": r.timestamp,
-                        }))
+                        })
                     })
                     .collect();
                 println!("{}", serde_json::to_string_pretty(&json_results)?);
@@ -224,17 +262,8 @@ fn run() -> Result<()> {
                 println!("No results found.");
                 return Ok(());
             }
-            let mut printed = 0;
-            for r in results.iter() {
-                let content = if strip {
-                    strip_tool_lines(&r.content)
-                } else {
-                    r.content.clone()
-                };
-                if strip && content.trim().is_empty() {
-                    continue;
-                }
-                if printed > 0 {
+            for (i, r) in results.iter().enumerate() {
+                if i > 0 {
                     println!("---");
                 }
                 let project = format_project_name(&r.project);
@@ -245,17 +274,13 @@ fn run() -> Result<()> {
                     r.session_id,
                     r.timestamp.as_deref().unwrap_or("unknown")
                 );
-                let content: String = if content.chars().count() > 300 {
-                    let truncated: String = content.chars().take(300).collect();
+                let content: String = if r.content.chars().count() > 300 {
+                    let truncated: String = r.content.chars().take(300).collect();
                     format!("{truncated}...")
                 } else {
-                    content
+                    r.content.clone()
                 };
                 println!("{}", content);
-                printed += 1;
-            }
-            if printed == 0 {
-                println!("No results found.");
             }
         }
         Commands::Export {
@@ -434,8 +459,20 @@ fn run() -> Result<()> {
     Ok(())
 }
 
+/// Whether the error comes from writing to a pipe whose reader has exited.
+fn is_broken_pipe(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
+    })
+}
+
 fn main() {
     if let Err(e) = run() {
+        if is_broken_pipe(&e) {
+            return;
+        }
         eprintln!("Error: {e:#}");
         std::process::exit(1);
     }
@@ -444,6 +481,81 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_parse_date_bound_accepts_dates_and_date_times() {
+        assert_eq!(parse_date_bound("2026-12-03").unwrap(), "2026-12-03");
+        assert_eq!(
+            parse_date_bound("2026-12-03T23:59:59Z").unwrap(),
+            "2026-12-03T23:59:59Z"
+        );
+        assert_eq!(
+            parse_date_bound("2026-12-03T05:08:16.651Z").unwrap(),
+            "2026-12-03T05:08:16.651Z"
+        );
+        assert_eq!(
+            parse_date_bound("2026-12-03T09:00:00+09:00").unwrap(),
+            "2026-12-03T00:00:00Z"
+        );
+        assert_eq!(
+            parse_date_bound("2026-12-03T23:59:59").unwrap(),
+            "2026-12-03T23:59:59Z"
+        );
+        assert_eq!(
+            parse_date_bound("2026-12-03T23:59").unwrap(),
+            "2026-12-03T23:59:00Z"
+        );
+    }
+
+    #[test]
+    fn test_parse_date_bound_rejects_other_forms() {
+        for value in [
+            "yesterday",
+            "1 week ago",
+            "7d",
+            "2026-12-1",
+            "2026/12/01",
+            "12-01",
+            "2026-13-01",
+            "2026-02-30",
+            "20261201",
+            "",
+        ] {
+            assert!(parse_date_bound(value).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn test_date_options_are_checked_on_the_command_line() {
+        for sub in ["search", "list"] {
+            let mut args = vec!["claude-vault", sub];
+            if sub == "search" {
+                args.push("q");
+            }
+            let ok = [
+                &args[..],
+                &["--since", "2026-12-03", "--until", "2026-12-03"],
+            ]
+            .concat();
+            assert!(Cli::try_parse_from(ok).is_ok());
+            let bad = [&args[..], &["--until", "yesterday"]].concat();
+            let err = Cli::try_parse_from(bad).err().unwrap().to_string();
+            assert!(err.contains("YYYY-MM-DD"), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_is_broken_pipe() {
+        let pipe = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+        assert!(is_broken_pipe(&anyhow::Error::from(pipe)));
+        let pipe = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+        assert!(is_broken_pipe(
+            &anyhow::Error::from(pipe).context("exporting")
+        ));
+        let other = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(!is_broken_pipe(&anyhow::Error::from(other)));
+        assert!(!is_broken_pipe(&anyhow::anyhow!("Broken pipe")));
+    }
 
     #[test]
     fn test_strip_tool_lines_removes_tool_use() {
