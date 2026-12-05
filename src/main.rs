@@ -1,3 +1,16 @@
+/// Like `std::println!`, but returns the write error from the enclosing
+/// function instead of panicking, so that a closed pipe (`| head`) ends the
+/// program quietly. Defined before the modules so that they use it too.
+macro_rules! println {
+    () => {
+        println!("")
+    };
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        writeln!(std::io::stdout(), $($arg)*)?
+    }};
+}
+
 mod db;
 mod fts;
 mod import;
@@ -175,7 +188,9 @@ fn run() -> Result<()> {
     // Handle completions before opening DB (no DB needed)
     if let Commands::Completions { shell } = &cli.command {
         let mut cmd = Cli::command();
-        generate(*shell, &mut cmd, "claude-vault", &mut std::io::stdout());
+        let mut script = Vec::new();
+        generate(*shell, &mut cmd, "claude-vault", &mut script);
+        std::io::Write::write_all(&mut std::io::stdout(), &script)?;
         return Ok(());
     }
 
@@ -444,8 +459,20 @@ fn run() -> Result<()> {
     Ok(())
 }
 
+/// Whether the error comes from writing to a pipe whose reader has exited.
+fn is_broken_pipe(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
+    })
+}
+
 fn main() {
     if let Err(e) = run() {
+        if is_broken_pipe(&e) {
+            return;
+        }
         eprintln!("Error: {e:#}");
         std::process::exit(1);
     }
@@ -515,6 +542,19 @@ mod tests {
             let err = Cli::try_parse_from(bad).err().unwrap().to_string();
             assert!(err.contains("YYYY-MM-DD"), "{err}");
         }
+    }
+
+    #[test]
+    fn test_is_broken_pipe() {
+        let pipe = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+        assert!(is_broken_pipe(&anyhow::Error::from(pipe)));
+        let pipe = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+        assert!(is_broken_pipe(
+            &anyhow::Error::from(pipe).context("exporting")
+        ));
+        let other = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(!is_broken_pipe(&anyhow::Error::from(other)));
+        assert!(!is_broken_pipe(&anyhow::anyhow!("Broken pipe")));
     }
 
     #[test]
