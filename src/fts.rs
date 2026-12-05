@@ -18,6 +18,8 @@ use std::borrow::Cow;
 fn is_unspaced_script(c: char) -> bool {
     matches!(c,
         '\u{3005}'..='\u{3007}' // 々 〆 〇
+        | '\u{3031}'..='\u{3035}' // 〱 〲 〳 〴 〵
+        | '\u{303B}' // 〻
         | '\u{3040}'..='\u{30FF}' // Hiragana, Katakana
         | '\u{31F0}'..='\u{31FF}' // Katakana Phonetic Extensions
         | '\u{3400}'..='\u{4DBF}' // CJK Extension A
@@ -222,6 +224,23 @@ mod tests {
                 tokens
             );
         }
+    }
+
+    #[test]
+    fn index_text_splits_iteration_marks() {
+        for (text, tokens) in [
+            ("時〻test", &["時", "〻", "test"][..]),
+            ("いろ〱ok", &["い", "ろ", "〱", "ok"][..]),
+            ("〲a", &["〲", "a"][..]),
+            ("x〳〵y", &["x", "〳", "〵", "y"][..]),
+            ("〴b", &["〴", "b"][..]),
+        ] {
+            assert_eq!(
+                index_text(text).split_whitespace().collect::<Vec<_>>(),
+                tokens
+            );
+        }
+        assert_eq!(match_query("時〻"), "\" 時  〻 \"");
     }
 
     #[test]
