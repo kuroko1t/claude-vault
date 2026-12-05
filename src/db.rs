@@ -1,7 +1,8 @@
 use crate::fts;
 use anyhow::{Context, Result};
+use rusqlite::types::ValueRef;
 use rusqlite::{
-    params, Connection, DatabaseName, OptionalExtension, Transaction, TransactionBehavior,
+    params, Connection, DatabaseName, OptionalExtension, Row, Transaction, TransactionBehavior,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -173,7 +174,7 @@ fn migrate_fts(conn: &Connection) -> Result<bool> {
         let mut rows = read.query([])?;
         while let Some(row) = rows.next()? {
             let id: i64 = row.get(0)?;
-            let content: String = row.get(1)?;
+            let content = content_lossy(row, 1)?;
             write.execute(params![id, fts::index_text(&content)])?;
         }
     }
@@ -184,6 +185,19 @@ fn migrate_fts(conn: &Connection) -> Result<bool> {
         eprintln!("Search index rebuilt ({message_count} messages).");
     }
     Ok(true)
+}
+
+/// Read a message body whatever its stored type. Rows written by other tools
+/// may hold invalid UTF-8 or a non-TEXT value; such a row must not make the
+/// index rebuild or a command fail, so bytes are decoded lossily, NULL becomes
+/// an empty string and numbers are formatted.
+fn content_lossy(row: &Row, idx: usize) -> rusqlite::Result<String> {
+    Ok(match row.get_ref(idx)? {
+        ValueRef::Text(b) | ValueRef::Blob(b) => String::from_utf8_lossy(b).into_owned(),
+        ValueRef::Null => String::new(),
+        ValueRef::Integer(i) => i.to_string(),
+        ValueRef::Real(f) => f.to_string(),
+    })
 }
 
 /// Whether the database already holds messages. Reads only, so it does not
@@ -458,7 +472,7 @@ pub fn search_with(
                 session_id: row.get(0)?,
                 project: row.get(1)?,
                 role: row.get(2)?,
-                content: row.get(3)?,
+                content: content_lossy(row, 3)?,
                 timestamp: row.get(4)?,
             })
         })?;
@@ -518,7 +532,7 @@ pub fn get_session_messages(conn: &Connection, session_id: &str) -> Result<Vec<S
                 session_id: row.get(0)?,
                 project: row.get(1)?,
                 role: row.get(2)?,
-                content: row.get(3)?,
+                content: content_lossy(row, 3)?,
                 timestamp: row.get(4)?,
             })
         })?
@@ -629,7 +643,7 @@ pub fn list_sessions(
 
     for session in &mut sessions {
         let candidates: Vec<String> = user_stmt
-            .query_map(params![&session.session_id], |row| row.get(0))?
+            .query_map(params![&session.session_id], |row| content_lossy(row, 0))?
             .collect::<Result<Vec<_>, _>>()?;
 
         session.first_user_message = candidates.into_iter().find(|c| is_meaningful_preview(c));
@@ -637,7 +651,7 @@ pub fn list_sessions(
         // If no meaningful user message found, try assistant messages
         if session.first_user_message.is_none() {
             let asst_candidates: Vec<String> = asst_stmt
-                .query_map(params![&session.session_id], |row| row.get(0))?
+                .query_map(params![&session.session_id], |row| content_lossy(row, 0))?
                 .collect::<Result<Vec<_>, _>>()?;
             session.first_user_message = asst_candidates
                 .into_iter()
@@ -748,7 +762,7 @@ pub fn verify(conn: &Connection) -> Result<()> {
     let rows = stmt.query_map([], |row| {
         Ok((
             row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
+            content_lossy(row, 1)?,
             row.get::<_, Option<String>>(2)?,
         ))
     })?;
@@ -1078,6 +1092,38 @@ mod tests {
         assert!(search_all(&conn, "預算").is_empty());
         insert_message(&conn, "s1", Some("u2"), "user", "新預算", None).unwrap();
         assert_eq!(search_all(&conn, "預算").len(), 1);
+    }
+
+    #[test]
+    fn test_migrates_rows_with_invalid_utf8_or_non_text_content() {
+        let tmp = NamedTempFile::new().unwrap();
+        {
+            let old = Connection::open(tmp.path()).unwrap();
+            old.execute_batch(LEGACY_SCHEMA).unwrap();
+            old.execute_batch(
+                "INSERT INTO messages(session_id, uuid, role, content)
+                     VALUES ('s1', 'u2', 'user', CAST(x'626164ff20776f7264' AS TEXT));
+                 INSERT INTO messages(session_id, uuid, role, content)
+                     VALUES ('s1', 'u3', 'user', x'626c6f62ff20627974657320');
+                 INSERT INTO messages(session_id, uuid, role, content)
+                     VALUES ('s1', 'u4', 'assistant', 42);",
+            )
+            .unwrap();
+        }
+
+        let conn = open_db(tmp.path()).unwrap();
+        assert_eq!(search_all(&conn, "預算").len(), 1);
+        assert_eq!(search_all(&conn, "run").len(), 1);
+        let hits = search_all(&conn, "word");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].content, "bad\u{FFFD} word");
+        assert_eq!(search_all(&conn, "bytes")[0].content, "blob\u{FFFD} bytes ");
+        assert_eq!(search_all(&conn, "42")[0].content, "42");
+
+        let messages = get_session_messages(&conn, "s1").unwrap();
+        assert_eq!(messages.len(), 4);
+        let sessions = list_sessions(&conn, 10, None, None, None).unwrap();
+        assert_eq!(sessions.len(), 1);
     }
 
     #[test]
