@@ -37,12 +37,12 @@ Export: claude-vault export <ID>
 
 ```
 $ claude-vault search "Docker"
-[user] user/my-project | 84d8d116 | 2026-02-04T01:15:53Z
+[user] user/my-project | 84d8d116-3f2a-4c1e-9b7d-5e6f1a2b3c4d | 2026-02-04T01:15:53.069Z
 docker info | grep -A5 "Build"
   buildx: Docker Buildx (Docker Inc.)
     Version:  v0.28.0
 ---
-[assistant] user/trading-bot | c86a3eec | 2026-02-09T23:40:43Z
+[assistant] user/trading-bot | c86a3eec-91b0-4d55-8a3e-2f7c6d1e0b9a | 2026-02-09T23:40:43.512Z
 The session is running inside Docker, so docker commands are not available.
 Run the following on the host:
   docker compose -f docker-compose.safe.yml build --no-cache
@@ -82,6 +82,8 @@ sudo mv claude-vault /usr/local/bin/
 curl -fsSL https://github.com/kuroko1t/claude-vault/releases/latest/download/claude-vault-aarch64-apple-darwin.tar.gz | tar xz
 sudo mv claude-vault /usr/local/bin/
 ```
+
+The Linux binaries need glibc 2.34 or later (Ubuntu 22.04, Debian 12, or newer). On older systems, build [from source](#from-source) instead.
 
 ### From crates.io
 
@@ -164,6 +166,9 @@ claude-vault import-file /path/to/session.jsonl --project my-project
 claude-vault search "Docker"
 claude-vault search "deploy" --project my-app
 claude-vault search "deploy" --since 2024-01-01 --until 2024-06-30
+claude-vault search "deploy" --role user           # only user (or assistant) messages
+claude-vault search "deploy" -l 50                 # up to 50 results (default 10)
+claude-vault search "cargo" --include-tools        # also match tool_use lines, hidden by default
 claude-vault search '"error handling" AND rust'   # FTS5 syntax
 claude-vault search "auth bug" --json              # machine-readable output
 ```
@@ -185,10 +190,11 @@ claude-vault export --last --format markdown > session.md
 ```bash
 claude-vault list
 claude-vault list --project my-app --since 2024-01-01
+claude-vault list -n 0                             # all sessions (default 20)
 claude-vault list --json
 ```
 
-`--since` and `--until` filter by the session start time and work as in `search`.
+`--since` and `--until` filter by the session start time and work as in `search`. Times shown by `list` and `search` are in UTC.
 
 ### Other commands
 
