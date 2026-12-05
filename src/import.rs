@@ -74,9 +74,13 @@ fn clean_content(content: &str) -> String {
         "task-notification",
     ];
     for tag in &tag_patterns {
-        while let Some(start) = result.find(&format!("<{tag}>")) {
-            if let Some(end) = result.find(&format!("</{tag}>")) {
-                let end = end + format!("</{tag}>").len();
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        while let Some(start) = result.find(&open) {
+            // Look for the closing tag only after the opening one, so a stray
+            // closing tag earlier in the text cannot produce a reversed range.
+            if let Some(end) = result[start + open.len()..].find(&close) {
+                let end = start + open.len() + end + close.len();
                 result.replace_range(start..end, "");
             } else {
                 break;
@@ -608,6 +612,50 @@ mod tests {
     }
 
     #[test]
+    fn test_clean_content_closing_tag_only() {
+        let input = "see </system-reminder> here";
+        assert_eq!(clean_content(input), input);
+    }
+
+    #[test]
+    fn test_clean_content_opening_tag_only() {
+        let input = "before <system-reminder>after";
+        assert_eq!(clean_content(input), "before after");
+    }
+
+    #[test]
+    fn test_clean_content_closing_tag_before_opening_tag() {
+        for tag in [
+            "system-reminder",
+            "local-command-caveat",
+            "local-command-stdout",
+            "command-name",
+            "command-message",
+            "command-args",
+            "task-notification",
+        ] {
+            let input = format!("stray </{tag}> then <{tag}>x");
+            assert_eq!(clean_content(&input), format!("stray </{tag}> then x"));
+
+            let input = format!("a </{tag}> b <{tag}>noise</{tag}> c");
+            assert_eq!(clean_content(&input), format!("a </{tag}> b  c"));
+        }
+    }
+
+    #[test]
+    fn test_clean_content_repeated_tags() {
+        let input = "a <command-name>x</command-name> b <command-name>y</command-name> c";
+        assert_eq!(clean_content(input), "a  b  c");
+    }
+
+    #[test]
+    fn test_clean_content_nested_tags() {
+        // The first closing tag ends the removal; the outer closing tag stays.
+        let input = "a <system-reminder>1<system-reminder>2</system-reminder>3</system-reminder> b";
+        assert_eq!(clean_content(input), "a 3</system-reminder> b");
+    }
+
+    #[test]
     fn test_is_noise() {
         assert!(is_noise(""));
         assert!(is_noise("\u{200b}"));
@@ -749,6 +797,17 @@ mod tests {
         let file = project.join("sess.jsonl");
         fs::write(&file, content).unwrap();
         (dir, file)
+    }
+
+    #[test]
+    fn test_import_message_with_closing_tag_before_opening_tag() {
+        let (conn, _db) = setup_db();
+        let text = "stray </system-reminder> then <system-reminder>x";
+        let (dir, _file) =
+            claude_dir_with(&msg_line(Some("s1"), "u1", "2024-01-01T00:00:00Z", text));
+        let stats = import_all(&conn, dir.path()).unwrap();
+        assert_eq!(stats.imported, 1);
+        assert_eq!(message_count(&conn), 1);
     }
 
     fn append(path: &Path, s: &str) {
