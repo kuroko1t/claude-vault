@@ -49,11 +49,13 @@ enum Commands {
         /// Filter by role (user or assistant)
         #[arg(short, long)]
         role: Option<String>,
-        /// Only show results after this date (e.g. 2024-01-01)
-        #[arg(long)]
+        /// Only show results from this date on, in UTC (YYYY-MM-DD or a
+        /// date-time such as 2024-01-01T09:00:00Z)
+        #[arg(long, value_name = "DATE", value_parser = parse_date_bound)]
         since: Option<String>,
-        /// Only show results before this date (e.g. 2024-12-31)
-        #[arg(long)]
+        /// Only show results up to this date, in UTC; YYYY-MM-DD includes the
+        /// whole day (or a date-time such as 2024-12-31T18:00:00Z)
+        #[arg(long, value_name = "DATE", value_parser = parse_date_bound)]
         until: Option<String>,
         /// Output as JSON
         #[arg(long)]
@@ -82,11 +84,13 @@ enum Commands {
         /// Filter by project name (substring match)
         #[arg(short, long)]
         project: Option<String>,
-        /// Only show sessions after this date (e.g. 2024-01-01)
-        #[arg(long)]
+        /// Only show sessions started from this date on, in UTC (YYYY-MM-DD
+        /// or a date-time such as 2024-01-01T09:00:00Z)
+        #[arg(long, value_name = "DATE", value_parser = parse_date_bound)]
         since: Option<String>,
-        /// Only show sessions before this date (e.g. 2024-12-31)
-        #[arg(long)]
+        /// Only show sessions started up to this date, in UTC; YYYY-MM-DD
+        /// includes the whole day (or a date-time such as 2024-12-31T18:00:00Z)
+        #[arg(long, value_name = "DATE", value_parser = parse_date_bound)]
         until: Option<String>,
         /// Output as JSON
         #[arg(long)]
@@ -116,6 +120,28 @@ enum ExportFormat {
     Markdown,
     Json,
     Text,
+}
+
+/// Check a `--since`/`--until` value. Stored timestamps are UTC strings such
+/// as `2024-06-30T12:34:56.789Z` and are compared as strings, so a date is
+/// kept as `YYYY-MM-DD` and a date-time is written in that form.
+fn parse_date_bound(value: &str) -> Result<String, String> {
+    use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
+
+    if db::is_whole_day(value) {
+        return Ok(value.to_string());
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(value) {
+        return Ok(dt
+            .with_timezone(&Utc)
+            .to_rfc3339_opts(SecondsFormat::AutoSi, true));
+    }
+    for format in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M"] {
+        if let Ok(dt) = NaiveDateTime::parse_from_str(value, format) {
+            return Ok(dt.and_utc().to_rfc3339_opts(SecondsFormat::AutoSi, true));
+        }
+    }
+    Err("expected YYYY-MM-DD or a date-time such as 2024-06-30T12:00:00Z (UTC)".to_string())
 }
 
 fn format_project_name(raw: &str) -> String {
@@ -428,6 +454,68 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_parse_date_bound_accepts_dates_and_date_times() {
+        assert_eq!(parse_date_bound("2026-12-03").unwrap(), "2026-12-03");
+        assert_eq!(
+            parse_date_bound("2026-12-03T23:59:59Z").unwrap(),
+            "2026-12-03T23:59:59Z"
+        );
+        assert_eq!(
+            parse_date_bound("2026-12-03T05:08:16.651Z").unwrap(),
+            "2026-12-03T05:08:16.651Z"
+        );
+        assert_eq!(
+            parse_date_bound("2026-12-03T09:00:00+09:00").unwrap(),
+            "2026-12-03T00:00:00Z"
+        );
+        assert_eq!(
+            parse_date_bound("2026-12-03T23:59:59").unwrap(),
+            "2026-12-03T23:59:59Z"
+        );
+        assert_eq!(
+            parse_date_bound("2026-12-03T23:59").unwrap(),
+            "2026-12-03T23:59:00Z"
+        );
+    }
+
+    #[test]
+    fn test_parse_date_bound_rejects_other_forms() {
+        for value in [
+            "yesterday",
+            "1 week ago",
+            "7d",
+            "2026-12-1",
+            "2026/12/01",
+            "12-01",
+            "2026-13-01",
+            "2026-02-30",
+            "20261201",
+            "",
+        ] {
+            assert!(parse_date_bound(value).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn test_date_options_are_checked_on_the_command_line() {
+        for sub in ["search", "list"] {
+            let mut args = vec!["claude-vault", sub];
+            if sub == "search" {
+                args.push("q");
+            }
+            let ok = [
+                &args[..],
+                &["--since", "2026-12-03", "--until", "2026-12-03"],
+            ]
+            .concat();
+            assert!(Cli::try_parse_from(ok).is_ok());
+            let bad = [&args[..], &["--until", "yesterday"]].concat();
+            let err = Cli::try_parse_from(bad).err().unwrap().to_string();
+            assert!(err.contains("YYYY-MM-DD"), "{err}");
+        }
+    }
 
     #[test]
     fn test_strip_tool_lines_removes_tool_use() {

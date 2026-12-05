@@ -383,6 +383,32 @@ pub struct SearchResult {
 
 /// Normalize a project filter so that "user/repo" also matches raw dir names like
 /// "-home-foo-ghq-github-com-user-repo". Replaces "/" with "-" for LIKE matching.
+/// Whether a date bound names a whole day: a valid date written exactly as
+/// `YYYY-MM-DD`.
+pub fn is_whole_day(value: &str) -> bool {
+    let b = value.as_bytes();
+    b.len() == 10
+        && b.iter().enumerate().all(|(i, c)| {
+            if i == 4 || i == 7 {
+                *c == b'-'
+            } else {
+                c.is_ascii_digit()
+            }
+        })
+        && chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").is_ok()
+}
+
+/// SQL condition for an upper date bound on `column`, bound to `?idx`.
+/// A whole day (`YYYY-MM-DD`) includes everything on that day (UTC); a
+/// date-time is compared as a string, inclusively.
+fn until_condition(column: &str, idx: usize, value: &str) -> String {
+    if is_whole_day(value) {
+        format!("{column} < date(?{idx}, '+1 day')")
+    } else {
+        format!("{column} <= ?{idx}")
+    }
+}
+
 fn normalize_project_filter(filter: &str) -> String {
     let normalized = filter.replace('/', "-");
     format!("%{normalized}%")
@@ -465,7 +491,8 @@ pub fn search_with(
     }
     if let Some(u) = filter.until {
         params_vec.push(Box::new(u.to_string()));
-        sql.push_str(&format!(" AND m.timestamp <= ?{}", params_vec.len()));
+        sql.push_str(" AND ");
+        sql.push_str(&until_condition("m.timestamp", params_vec.len(), u));
     }
     sql.push_str(" ORDER BY rank");
 
@@ -603,9 +630,11 @@ pub fn list_sessions(
         ));
         param_idx += 1;
     }
-    if until.is_some() {
-        conditions.push(format!(
-            "COALESCE(s.started_at, s.imported_at) <= ?{param_idx}"
+    if let Some(u) = until {
+        conditions.push(until_condition(
+            "COALESCE(s.started_at, s.imported_at)",
+            param_idx,
+            u,
         ));
         param_idx += 1;
     }
@@ -1368,6 +1397,37 @@ mod tests {
     }
 
     #[test]
+    fn test_search_until_whole_day_includes_that_day() {
+        let (conn, _tmp) = setup_db();
+        upsert_session(&conn, "s1", "proj", None).unwrap();
+        for (uuid, ts) in [
+            ("u1", "2024-06-29T23:59:59.999Z"),
+            ("u2", "2024-06-30T00:00:00.000Z"),
+            ("u3", "2024-06-30T23:59:59.999Z"),
+            ("u4", "2024-07-01T00:00:00.000Z"),
+        ] {
+            insert_message(&conn, "s1", Some(uuid), "user", "message", Some(ts)).unwrap();
+        }
+        let day = Some("2024-06-30");
+        assert_eq!(
+            search(&conn, "message", 10, None, None, day, day)
+                .unwrap()
+                .len(),
+            2
+        );
+        let until = search(&conn, "message", 10, None, None, None, day).unwrap();
+        assert_eq!(until.len(), 3);
+        // A date-time bound is inclusive and compared as before.
+        let until = Some("2024-06-30T00:00:00.000Z");
+        assert_eq!(
+            search(&conn, "message", 10, None, None, None, until)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
     fn test_search_empty_query() {
         let (conn, _tmp) = setup_db();
         upsert_session(&conn, "s1", "proj", None).unwrap();
@@ -1466,6 +1526,14 @@ mod tests {
         assert_eq!(sessions[0].session_id, "s2");
 
         let sessions = list_sessions(&conn, 100, None, None, Some("2024-03-01")).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].session_id, "s1");
+
+        let day = Some("2024-06-15");
+        let sessions = list_sessions(&conn, 100, None, day, day).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].session_id, "s2");
+        let sessions = list_sessions(&conn, 100, None, None, Some("2024-01-15")).unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].session_id, "s1");
     }

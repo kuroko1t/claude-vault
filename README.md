@@ -168,6 +168,8 @@ claude-vault search '"error handling" AND rust'   # FTS5 syntax
 claude-vault search "auth bug" --json              # machine-readable output
 ```
 
+`--since` and `--until` take a date (`YYYY-MM-DD`) or a date-time such as `2024-06-30T12:00:00Z`, both in UTC. A date given to `--until` includes that whole day, so `--since 2024-06-30 --until 2024-06-30` finds everything on June 30. Other forms are rejected.
+
 ### export
 
 Export a session to Markdown, JSON, or plain text. Accepts session ID prefixes (like git short hashes):
@@ -185,6 +187,8 @@ claude-vault list
 claude-vault list --project my-app --since 2024-01-01
 claude-vault list --json
 ```
+
+`--since` and `--until` filter by the session start time and work as in `search`.
 
 ### Other commands
 
