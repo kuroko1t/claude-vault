@@ -55,10 +55,18 @@ fn init_schema(conn: &Connection) -> Result<()> {
     // The file or its directory cannot be written. Leave the schema as it is
     // so that reading still works; `search` then queries the old index.
     if conn.is_readonly(DatabaseName::Main)? {
-        eprintln!(
-            "Warning: the database is read-only, so its search index cannot be updated; \
-             searching the old index (CJK text matches only as it did before 0.1.6)."
-        );
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version < FIRST_CJK_INDEX_VERSION {
+            eprintln!(
+                "Warning: the database is read-only, so its search index cannot be updated; \
+                 searching the old index (CJK text matches only as it did before 0.1.6)."
+            );
+        } else {
+            eprintln!(
+                "Warning: the database is read-only, so its search index cannot be updated; \
+                 searching the existing index (some full-width text may not match)."
+            );
+        }
         return Ok(());
     }
     // Either this process rebuilds the index or it waits for another one that
@@ -127,8 +135,15 @@ const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 const MIGRATION_BUSY_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Bump when the tokenization rule or FTS schema changes; stored in
-/// `PRAGMA user_version`. Databases from older versions (0) are reindexed.
-const FTS_INDEX_VERSION: i64 = 1;
+/// `PRAGMA user_version`. Databases from older versions are reindexed.
+/// Version 1 was built from the main branch before 0.1.6 and splits text
+/// almost like version 2, which adds full-width folding, CJK Extension G/H
+/// and iteration marks.
+const FTS_INDEX_VERSION: i64 = 2;
+
+/// The first version whose index splits CJK text per character. Releases
+/// before 0.1.6 left `user_version` at 0 and indexed with `porter unicode61`.
+const FIRST_CJK_INDEX_VERSION: i64 = 1;
 
 /// Bring the FTS index up to `FTS_INDEX_VERSION`, rebuilding it from `messages`
 /// if needed. The index is contentless and holds `fts::index_text(content)`;
@@ -413,8 +428,10 @@ pub fn search_with(
     mut keep: impl FnMut(&mut SearchResult) -> bool,
 ) -> Result<Vec<SearchResult>> {
     // A read-only database may still have the index of an older release.
+    // A version 1 index splits text like the current one except for a few
+    // characters, so it is queried the current way.
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    let escaped = if version < FTS_INDEX_VERSION {
+    let escaped = if version < FIRST_CJK_INDEX_VERSION {
         fts::legacy_match_query(query)
     } else {
         fts::match_query(query)
@@ -1184,6 +1201,59 @@ mod tests {
             .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
             .unwrap();
         assert_eq!(timeout, BUSY_TIMEOUT.as_millis() as i64);
+    }
+
+    /// A database whose index was built with the version 1 rule, which did not
+    /// fold full-width letters: stands in for one made by the main branch
+    /// before 0.1.6.
+    fn version_1_db() -> NamedTempFile {
+        let tmp = NamedTempFile::new().unwrap();
+        let conn = open_db(tmp.path()).unwrap();
+        upsert_session(&conn, "s1", "proj", None).unwrap();
+        insert_message(&conn, "s1", Some("u1"), "user", "ＡＰＩ 本月預算", None).unwrap();
+        conn.execute_batch(
+            "DELETE FROM messages_fts;
+             INSERT INTO messages_fts(rowid, content)
+                SELECT id, 'ＡＰＩ 本 月 預 算' FROM messages;
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        assert!(search_all(&conn, "API").is_empty());
+        tmp
+    }
+
+    #[test]
+    fn test_reindexes_version_1_db() {
+        let tmp = version_1_db();
+        let conn = open_db(tmp.path()).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, FTS_INDEX_VERSION);
+        assert_eq!(search_all(&conn, "API").len(), 1);
+        assert_eq!(search_all(&conn, "ＡＰＩ").len(), 1);
+        assert_eq!(search_all(&conn, "預算").len(), 1);
+    }
+
+    #[test]
+    fn test_read_only_version_1_db_is_queried_the_current_way() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = version_1_db();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o444)).unwrap();
+        if std::fs::OpenOptions::new()
+            .write(true)
+            .open(tmp.path())
+            .is_ok()
+        {
+            return; // permissions are not enforced (e.g. running as root)
+        }
+
+        let conn = open_db(tmp.path()).unwrap();
+        assert!(conn.is_readonly(DatabaseName::Main).unwrap());
+        // Per-character CJK matching still works; the legacy query would
+        // need the whole run.
+        assert_eq!(search_all(&conn, "預算").len(), 1);
     }
 
     #[test]
